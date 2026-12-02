@@ -10,7 +10,11 @@ import anyascii
 import ftfy
 
 from sonora.core.artists import get_primary_artist, normalize_artist_name
-from sonora.core.constants import ALBUM_COVER_NAMES, COMPANION_LYRICS_EXTS
+from sonora.core.constants import (
+    ALBUM_COVER_NAMES,
+    COMPANION_LYRICS_EXTS,
+    SUPPORTED_EXTS,
+)
 from sonora.core.library_paths import parse_track_filename, safe_case_rename
 from sonora.core.logger import LOG
 from sonora.core.text import normalize_str, safe_int
@@ -25,13 +29,14 @@ def find_companion_lyrics(
     """Find all existing companion lyric files (.lrc) for a given audio file."""
     parent = audio_file.parent
     stem = audio_file.stem
+    in_singles = in_singles or parent.name.lower() == "singles"
     results: list[Path] = []
     for ext in COMPANION_LYRICS_EXTS:
         candidate = parent / f"{stem}{ext}"
         if candidate.is_file():
             results.append(candidate)
 
-    if not results and track_number is not None and parent.is_dir():
+    if not results and not in_singles and track_number is not None and parent.is_dir():
         parsed_track = safe_int(track_number)
         if parsed_track is not None:
             try:
@@ -48,12 +53,16 @@ def find_companion_lyrics(
 
     if not results and in_singles and parent.is_dir():
         try:
+            entries = list(parent.iterdir())
             lrc_candidates = [
                 c
-                for c in parent.iterdir()
+                for c in entries
                 if c.suffix.lower() in COMPANION_LYRICS_EXTS and c.is_file()
             ]
-            if len(lrc_candidates) == 1:
+            audio_count = sum(
+                1 for c in entries if c.is_file() and c.suffix.lower() in SUPPORTED_EXTS
+            )
+            if len(lrc_candidates) == 1 and audio_count <= 1:
                 results.append(lrc_candidates[0])
         except OSError:
             pass
@@ -126,6 +135,9 @@ _LYRICS_TIMESTAMP_REGEX = re.compile(
 )
 _LYRICS_EXTRACT_TS_REGEX = re.compile(
     r"(?:(\[)|<)(\d{1,3}):([0-5]\d)(?:[\.:](\d{1,6}))?(?(1)\]|>)"
+)
+_ENHANCED_BACKING_VOCAL_SPAN_REGEX = re.compile(
+    r"(?:<\d{1,3}:[0-5]\d(?:[\.:]\d{1,6})?>)?\([^)]*\)(?:<\d{1,3}:[0-5]\d(?:[\.:]\d{1,6})?>)?"
 )
 _LYRICS_JUNK_PATTERNS = [
     re.compile(
@@ -453,15 +465,40 @@ def is_lyrics_duration_valid(
     ):
         return False
     for line in lyrics_text.splitlines():
-        # Repeated line timestamps are valid; only inline word marks must increase.
+        # Repeated line timestamps are valid; inline word marks must increase
+        # within the main vocal and within each overlapping backing-vocal span.
         if "<" not in line:
             continue
-        timestamps = [
+        backing_spans = list(_ENHANCED_BACKING_VOCAL_SPAN_REGEX.finditer(line))
+        if not backing_spans:
+            timestamps = [
+                int(match[2]) * 60 + int(match[3]) + float(f"0.{match[4] or '0'}")
+                for match in _LYRICS_EXTRACT_TS_REGEX.finditer(line)
+            ]
+            if timestamps != sorted(timestamps):
+                return False
+            continue
+        main_line = _ENHANCED_BACKING_VOCAL_SPAN_REGEX.sub(" ", line)
+        main_timestamps = [
             int(match[2]) * 60 + int(match[3]) + float(f"0.{match[4] or '0'}")
-            for match in _LYRICS_EXTRACT_TS_REGEX.finditer(line)
+            for match in _LYRICS_EXTRACT_TS_REGEX.finditer(main_line)
         ]
-        if timestamps != sorted(timestamps):
+        if main_timestamps != sorted(main_timestamps):
             return False
+        line_start = main_timestamps[0] if main_timestamps else None
+        for span in backing_spans:
+            bg_timestamps = [
+                int(match[2]) * 60 + int(match[3]) + float(f"0.{match[4] or '0'}")
+                for match in _LYRICS_EXTRACT_TS_REGEX.finditer(span.group(0))
+            ]
+            if bg_timestamps != sorted(bg_timestamps):
+                return False
+            if (
+                line_start is not None
+                and bg_timestamps
+                and bg_timestamps[0] < line_start - 0.001
+            ):
+                return False
     if audio_duration is None or audio_duration <= 0:
         return True
     if not math.isfinite(audio_duration):
@@ -561,6 +598,11 @@ def is_script_concordant(
         return True
     non_latin_count = sum(1 for char in letters if _NON_LATIN_SCRIPT_REGEX.search(char))
     if (non_latin_count / len(letters)) < 0.20:
+        return True
+    latin_count = len(letters) - non_latin_count
+    # Bilingual tracks with substantial Latin lyrics (e.g. English/Arabic or
+    # English/Korean collaborations) are not foreign-script collisions.
+    if latin_count >= 100 and (latin_count / len(letters)) >= 0.30:
         return True
     if title:
         body = lyrics_word_body(cleaned_lyrics)
