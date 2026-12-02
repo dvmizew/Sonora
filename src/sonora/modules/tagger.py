@@ -3,7 +3,13 @@ import os
 import threading
 from collections import Counter, deque
 from collections.abc import Iterator, Mapping
-from concurrent.futures import Executor, Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    CancelledError,
+    Executor,
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+)
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -88,6 +94,8 @@ class _AlbumMetadataContext:
     itunes_layout_verified: bool = False
     cuesheet_content: str | None = None
     cover_path: Path | None = None
+    cover_attempted: bool = False
+    mb_album_searched: bool = False
     sample_artist: str | None = None
     sample_album: str | None = None
 
@@ -200,6 +208,8 @@ def _update_metadata(
         album_context.mb_release_details,
         target_album_artist=album_context.sample_artist,
         force=force,
+        mb_album_searched=album_context.mb_album_searched,
+        target_album_title=album_context.sample_album,
     )
     if "identity" in track_info.metadata_conflicts:
         return
@@ -235,6 +245,8 @@ def _update_metadata(
             album_context.mb_release_details,
             target_album_artist=album_context.sample_artist,
             force=force,
+            mb_album_searched=album_context.mb_album_searched,
+            target_album_title=album_context.sample_album,
         )
     verified_itunes_details = (
         album_context.itunes_details if album_context.itunes_layout_verified else None
@@ -388,6 +400,15 @@ def process_single_track(
                 metadata_conflicts=track_info.metadata_conflicts.copy(),
             )
 
+        album_cover_attempted = bool(
+            album_context.cover_attempted
+            and album_context.sample_artist
+            and album_context.sample_album
+            and normalize_str(track_info.artist)
+            == normalize_str(album_context.sample_artist)
+            and normalize_str(track_info.album or "")
+            == normalize_str(album_context.sample_album)
+        )
         return _process_audio_and_save_tags(
             track_info=track_info,
             original_metadata=original_metadata,
@@ -401,6 +422,7 @@ def process_single_track(
             musixmatch_token=musixmatch_token,
             lyrics_lookup_state=lyrics_lookup_state,
             sibling_metadata=album_context.track_metadata or None,
+            album_cover_attempted=album_cover_attempted,
             force=force,
             dry_run=dry_run,
         )
@@ -574,6 +596,10 @@ def _resolve_album_metadata_context(
         for audio_path, track in zip(audio_files, track_metadata, strict=True)
         if track is not None
     }
+    if len(audio_files) == 1 and get_config().is_generic_container(
+        get_album_root_directory(album_dir).name
+    ):
+        return album_context
     try:
         sample_artist, sample_album = _resolve_album_folder_identity(
             album_dir, audio_files, track_metadata
@@ -619,6 +645,8 @@ def _resolve_album_metadata_context(
                 expected_medium_count=total_discs,
                 expected_advisory=expected_advisory,
             )
+            if not (release_info and release_info.get("id")):
+                album_context.mb_album_searched = True
         if release_info and release_info.get("id"):
             album_context.musicbrainz_id = str(release_info["id"])
             album_context.mb_release_details = (
@@ -726,6 +754,7 @@ def _resolve_album_metadata_context(
                 force=force,
                 dry_run=dry_run,
             )
+            album_context.cover_attempted = True
     except _NETWORK_EXCEPTIONS as error:
         LOG.debug(f"Pre-fetching artwork album metadata failed: {error}")
 
@@ -1108,9 +1137,12 @@ def tag_album_folder(
         )
     )
     album_groups = group_files_by_album_root(all_audio_files)
+    album_items = list(album_groups.items())
 
     results: list[TrackInfo] = []
-    current_album_results: list[TrackInfo] = []
+    folder_results: dict[int, list[TrackInfo]] = {}
+    results_lock = threading.Lock()
+    cancel_event = threading.Event()
     lyrics_lookup_state: dict[str, Any] = {
         "lock": threading.Lock(),
         "request_slots": threading.BoundedSemaphore(min(3, max_threads)),
@@ -1121,100 +1153,101 @@ def tag_album_folder(
     completed = False
     with suppress(KeyboardInterrupt), create_progress() as progress:
         task = progress.add_task("[cyan]Tagging tracks...", total=len(all_audio_files))
+        folder_workers = max(1, min(max_threads, len(album_items)))
 
         with (
             interactive_pause_listener(progress, task) as pause_stop_event,
             ThreadPoolExecutor(max_workers=max_threads) as executor,
             ThreadPoolExecutor(max_workers=max_threads) as provider_executor,
-            ThreadPoolExecutor(max_workers=min(2, max_threads)) as album_executor,
+            ThreadPoolExecutor(max_workers=folder_workers) as folder_executor,
         ):
-            try:
-                for album_dir, audio_files, context_future in _prefetch_album_contexts(
-                    album_groups,
-                    outdated_files,
-                    album_executor,
+
+            def _process_album_group(
+                index: int, album_dir: Path, audio_files: list[Path]
+            ) -> None:
+                if cancel_event.is_set():
+                    return
+                wait_if_paused()
+                if not any(path in outdated_files for path in audio_files):
+                    try:
+                        cached_tracks = list(
+                            executor.map(
+                                metadata_module.read_track_metadata, audio_files
+                            )
+                        )
+                    except OSError:
+                        pass
+                    else:
+                        with results_lock:
+                            folder_results[index] = cached_tracks
+                        progress.advance(task, len(audio_files))
+                        return
+
+                folder_name = album_dir.name
+                LOG.detail(
+                    f"[bold cyan]Album:[/] [white]{escape(folder_name)}[/] [dim]({len(audio_files)} tracks)[/]"
+                )
+
+                companion_cue = cuesheet_module.find_companion_cuesheet(album_dir)
+                album_cue_content = (
+                    cuesheet_module.read_cuesheet_content(companion_cue)
+                    if companion_cue
+                    else None
+                )
+
+                album_context = _resolve_album_metadata_context(
+                    album_dir,
+                    audio_files,
                     discogs_user_token=discogs_user_token,
                     fetch_itunes_art=fetch_itunes_art,
                     force=force,
                     dry_run=dry_run,
-                    window=min(2, max_threads) + 1,
-                ):
+                )
+                if cancel_event.is_set():
+                    return
+
+                album_context.cuesheet_content = album_cue_content
+                current_album_results: list[TrackInfo] = []
+                future_to_file = {
+                    executor.submit(
+                        process_single_track,
+                        file_path=audio_file,
+                        fetch_bpm=fetch_bpm,
+                        fetch_key=fetch_key,
+                        fetch_lyrics=fetch_lyrics,
+                        fetch_itunes_art=fetch_itunes_art
+                        and album_context.has_album_context,
+                        lastfm_api_key=lastfm_api_key,
+                        acoustid_api_key=acoustid_api_key,
+                        discogs_user_token=discogs_user_token,
+                        genius_api_token=genius_api_token,
+                        musixmatch_token=musixmatch_token,
+                        lyrics_lookup_state=lyrics_lookup_state,
+                        force=force,
+                        dry_run=dry_run,
+                        album_context=album_context,
+                        provider_executor=provider_executor,
+                    ): audio_file
+                    for audio_file in audio_files
+                }
+
+                for future in as_completed(future_to_file):
+                    if cancel_event.is_set():
+                        for pending_future in future_to_file:
+                            pending_future.cancel()
+                        return
                     wait_if_paused()
-                    if context_future is None:
-                        try:
-                            results.extend(
-                                list(
-                                    executor.map(
-                                        metadata_module.read_track_metadata, audio_files
-                                    )
-                                )
-                            )
-                        except OSError:
-                            outdated_files.update(audio_files)
-                        else:
-                            progress.advance(task, len(audio_files))
-                            continue
-                    folder_name = album_dir.name
-                    LOG.detail(
-                        f"[bold cyan]Album:[/] [white]{escape(folder_name)}[/] [dim]({len(audio_files)} tracks)[/]"
-                    )
-
-                    companion_cue = cuesheet_module.find_companion_cuesheet(album_dir)
-                    album_cue_content = (
-                        cuesheet_module.read_cuesheet_content(companion_cue)
-                        if companion_cue
-                        else None
-                    )
-
-                    album_context = (
-                        context_future.result()
-                        if context_future is not None
-                        else _resolve_album_metadata_context(
-                            album_dir,
-                            audio_files,
-                            discogs_user_token=discogs_user_token,
-                            fetch_itunes_art=fetch_itunes_art,
-                            force=force,
-                            dry_run=dry_run,
+                    audio_file = future_to_file[future]
+                    try:
+                        track_info = future.result()
+                    except CancelledError:
+                        return
+                    except _NETWORK_EXCEPTIONS as error:
+                        LOG.warning(
+                            f"Failed to process {escape(audio_file.name)}: {escape(str(error))}"
                         )
-                    )
-
-                    album_context.cuesheet_content = album_cue_content
-                    current_album_results = []
-                    future_to_file = {
-                        executor.submit(
-                            process_single_track,
-                            file_path=audio_file,
-                            fetch_bpm=fetch_bpm,
-                            fetch_key=fetch_key,
-                            fetch_lyrics=fetch_lyrics,
-                            fetch_itunes_art=fetch_itunes_art
-                            and album_context.has_album_context,
-                            lastfm_api_key=lastfm_api_key,
-                            acoustid_api_key=acoustid_api_key,
-                            discogs_user_token=discogs_user_token,
-                            genius_api_token=genius_api_token,
-                            musixmatch_token=musixmatch_token,
-                            lyrics_lookup_state=lyrics_lookup_state,
-                            force=force,
-                            dry_run=dry_run,
-                            album_context=album_context,
-                            provider_executor=provider_executor,
-                        ): audio_file
-                        for audio_file in audio_files
-                    }
-
-                    for future in as_completed(future_to_file):
-                        wait_if_paused()
-                        audio_file = future_to_file[future]
-                        try:
-                            track_info = future.result()
-                            current_album_results.append(track_info)
-                        except _NETWORK_EXCEPTIONS as error:
-                            LOG.warning(
-                                f"Failed to process {escape(audio_file.name)}: {escape(str(error))}"
-                            )
-                            if failures is not None:
+                        if failures is not None:
+                            with results_lock:
                                 failures.append(
                                     {
                                         "file": str(audio_file.resolve()),
@@ -1223,64 +1256,82 @@ def tag_album_folder(
                                         "error_type": type(error).__name__,
                                     }
                                 )
-                        progress.advance(task)
+                    else:
+                        current_album_results.append(track_info)
+                        with results_lock:
+                            folder_results.setdefault(index, []).append(track_info)
+                    progress.advance(task)
 
-                    valid_tracks = [
-                        t
-                        for t in current_album_results
-                        if album_context.has_album_context
-                        and not t.is_alien
-                        and not {"identity", "isrc"}.intersection(t.metadata_conflicts)
-                    ]
-                    _harmonize_album_genres(
-                        valid_tracks,
-                        album_context.deezer_details,
-                        album_context.itunes_details
-                        if album_context.itunes_layout_verified
-                        else None,
-                        dry_run=dry_run,
-                    )
-                    _harmonize_album_artists(valid_tracks, dry_run=dry_run)
-                    _finalize_album_assets_and_replaygain(
-                        album_dir,
+                if cancel_event.is_set():
+                    return
+
+                valid_tracks = [
+                    t
+                    for t in current_album_results
+                    if album_context.has_album_context
+                    and not t.is_alien
+                    and not {"identity", "isrc"}.intersection(t.metadata_conflicts)
+                ]
+                _harmonize_album_genres(
+                    valid_tracks,
+                    album_context.deezer_details,
+                    album_context.itunes_details
+                    if album_context.itunes_layout_verified
+                    else None,
+                    dry_run=dry_run,
+                )
+                _harmonize_album_artists(valid_tracks, dry_run=dry_run)
+                _finalize_album_assets_and_replaygain(
+                    album_dir,
+                    current_album_results,
+                    valid_tracks,
+                    album_context.sample_artist,
+                    album_context.mb_release_details,
+                    fetch_replaygain=fetch_replaygain,
+                    force=force,
+                    dry_run=dry_run,
+                    max_threads=max(1, min(max_threads, len(audio_files))),
+                    fetch_artwork=fetch_itunes_art and album_context.has_album_context,
+                )
+                if not dry_run:
+                    current_album_results = _record_persisted_album(
                         current_album_results,
-                        valid_tracks,
-                        album_context.sample_artist,
-                        album_context.mb_release_details,
+                        state_vault,
+                        state_status,
+                        fetch_bpm=fetch_bpm,
+                        fetch_key=fetch_key,
                         fetch_replaygain=fetch_replaygain,
-                        force=force,
-                        dry_run=dry_run,
-                        max_threads=max_threads,
-                        fetch_artwork=fetch_itunes_art
-                        and album_context.has_album_context,
+                        fetch_lyrics=fetch_lyrics,
+                        fetch_itunes_art=fetch_itunes_art,
                     )
-                    if not dry_run:
-                        current_album_results = _record_persisted_album(
-                            current_album_results,
-                            state_vault,
-                            state_status,
-                            fetch_bpm=fetch_bpm,
-                            fetch_key=fetch_key,
-                            fetch_replaygain=fetch_replaygain,
-                            fetch_lyrics=fetch_lyrics,
-                            fetch_itunes_art=fetch_itunes_art,
-                        )
-                    results.extend(current_album_results)
-                    current_album_results = []
-                    future_to_file.clear()
+                with results_lock:
+                    folder_results[index] = current_album_results
+
+            try:
+                folder_futures = [
+                    folder_executor.submit(
+                        _process_album_group, idx, album_dir, audio_files
+                    )
+                    for idx, (album_dir, audio_files) in enumerate(album_items)
+                ]
+                for folder_future in as_completed(folder_futures):
+                    wait_if_paused()
+                    folder_future.result()
             except (KeyboardInterrupt, RuntimeError) as exc:
+                cancel_event.set()
                 if not is_interruption(exc):
                     raise
                 resume_workers(pause_stop_event)
                 # Running tracks may await provider tasks; cancel every queue before joining any pool.
-                for worker_pool in (executor, provider_executor, album_executor):
+                for worker_pool in (folder_executor, executor, provider_executor):
                     worker_pool.shutdown(wait=False, cancel_futures=True)
-                for worker_pool in (executor, provider_executor, album_executor):
+                for worker_pool in (folder_executor, executor, provider_executor):
                     worker_pool.shutdown(wait=True, cancel_futures=True)
                 raise KeyboardInterrupt from None
         completed = True
 
+    for idx in range(len(album_items)):
+        results.extend(folder_results.get(idx, []))
     if not completed:
-        results.extend(current_album_results)
         raise InterruptedOperationError(results) from None
     return results

@@ -31,14 +31,17 @@ from sonora.services.genius import (
 from sonora.services.itunes import (
     fetch_itunes_album_details,
     fetch_itunes_track_metadata,
+    search_itunes,
 )
 from sonora.services.lastfm import fetch_lastfm_tags
 from sonora.services.musicbrainz import (
     _parse_recording_credits,
+    _score_musicbrainz_candidate,
     _tiebreak_same_release_group,
     fetch_cover_art_archive_url,
     fetch_musicbrainz_release_details,
     fetch_track_mbid,
+    search_musicbrainz_release,
 )
 from sonora.services.theaudiodb import fetch_artist_images
 from tests.fixtures import image_bytes
@@ -186,6 +189,110 @@ class TestMusicBrainzService(IsolatedTestCase):
         self.assertEqual(credits["lyricist"], "Carol, Dave")
         self.assertEqual(credits["producers"], "Prod")
         self.assertEqual(credits["musicbrainz_workid"], work_uuid)
+
+    @patch("sonora.services.musicbrainz.musicbrainzngs")
+    def test_fetch_track_mbid_filters_disambiguation_and_duration(
+        self, mock_mb: MagicMock
+    ) -> None:
+        canonical_id = "11111111-1111-1111-1111-111111111111"
+        dj_mix_id = "22222222-2222-2222-2222-222222222222"
+        disambig_id = "33333333-3333-3333-3333-333333333333"
+        wrong_len_id = "44444444-4444-4444-4444-444444444444"
+        mock_mb.search_recordings.return_value = {
+            "recording-list": [
+                {
+                    "id": dj_mix_id,
+                    "title": "Song",
+                    "disambiguation": "DJ mix",
+                    "length": "200000",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                },
+                {
+                    "id": wrong_len_id,
+                    "title": "Song",
+                    "disambiguation": "",
+                    "length": "240000",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                },
+                {
+                    "id": disambig_id,
+                    "title": "Song",
+                    "disambiguation": "album version",
+                    "length": "201000",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                },
+                {
+                    "id": canonical_id,
+                    "title": "Song",
+                    "disambiguation": "",
+                    "length": "200000",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                },
+            ]
+        }
+
+        mbid = fetch_track_mbid("Artist", "Song", duration=200.0)
+        self.assertEqual(mbid, canonical_id)
+
+    def test_score_musicbrainz_candidate_explicit_and_medium_count(self) -> None:
+        base_release: dict[str, object] = {
+            "id": MBID,
+            "title": "Album",
+            "artist-credit": [{"artist": {"name": "Artist"}}],
+            "status": "Official",
+        }
+        explicit_release = {**base_release, "disambiguation": "explicit"}
+        self.assertEqual(
+            _score_musicbrainz_candidate(
+                explicit_release, "Artist", "Album", expected_advisory=None
+            ),
+            0.0,
+        )
+        self.assertGreater(
+            _score_musicbrainz_candidate(
+                explicit_release, "Artist", "Album", expected_advisory="Explicit"
+            ),
+            0.0,
+        )
+
+        digital_1disc: dict[str, object] = {
+            **base_release,
+            "medium-count": 1,
+            "medium-list": [{"format": "Digital Media"}],
+        }
+        vinyl_2lp: dict[str, object] = {
+            **base_release,
+            "medium-count": 2,
+            "medium-list": [{"format": '12" Vinyl'}, {"format": '12" Vinyl'}],
+        }
+        score_1disc = _score_musicbrainz_candidate(
+            digital_1disc, "Artist", "Album", expected_medium_count=1
+        )
+        score_2lp = _score_musicbrainz_candidate(
+            vinyl_2lp, "Artist", "Album", expected_medium_count=1
+        )
+        self.assertGreaterEqual(score_1disc - score_2lp, 75.0)
+
+    @patch("sonora.services.musicbrainz.fetch_artist_discography")
+    @patch("sonora.services.musicbrainz.musicbrainzngs")
+    def test_search_musicbrainz_release_skips_eager_discography_fetch(
+        self, mock_mb: MagicMock, mock_discog: MagicMock
+    ) -> None:
+        mock_mb.search_releases.return_value = {
+            "release-list": [
+                {
+                    "id": MBID,
+                    "title": "Album Title",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                    "status": "Official",
+                }
+            ]
+        }
+
+        release = search_musicbrainz_release("Artist", "Album Title")
+        assert release is not None
+        self.assertEqual(release["id"], MBID)
+        mock_discog.assert_not_called()
 
 
 class TestArtistResolutionService(IsolatedTestCase):
@@ -408,6 +515,15 @@ class TestItunesService(IsolatedTestCase):
         )
         mock_set_cache.assert_called_once_with("itunes_album_lookup:v6:999999", None)
 
+    @patch("sonora.services.itunes.SESSION.get")
+    def test_search_itunes_song_uses_limit_15(self, mock_get: MagicMock) -> None:
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"results": []}
+        mock_get.return_value = resp
+
+        self.assertEqual(search_itunes("Artist", "Song", entity="song"), [])
+        self.assertEqual(mock_get.call_args.kwargs["params"]["limit"], "15")
+
 
 class TestDiscogsService(IsolatedTestCase):
     @patch("sonora.services.discogs.SESSION.get")
@@ -528,6 +644,21 @@ class TestDiscogsService(IsolatedTestCase):
         self.assertIsNone(fallback["catalog_number"])
         self.assertEqual(fallback["barcode"], "012345678")
         mock_set_cache.assert_not_called()
+
+    @patch("sonora.services.discogs.SESSION.get")
+    def test_discogs_negative_caches_404_and_empty_search(
+        self, mock_get: MagicMock
+    ) -> None:
+        not_found = MagicMock(status_code=404)
+        empty_search = MagicMock(status_code=200)
+        empty_search.json.return_value = {"results": []}
+        mock_get.side_effect = [not_found, empty_search]
+
+        self.assertIsNone(fetch_discogs_release_details(40404, user_token="tok"))
+        self.assertIsNone(fetch_discogs_release_details(40404, user_token="tok"))
+        self.assertIsNone(search_discogs_release("Artist", "Missing", user_token="tok"))
+        self.assertIsNone(search_discogs_release("Artist", "Missing", user_token="tok"))
+        self.assertEqual(mock_get.call_count, 2)
 
 
 class TestGeniusService(IsolatedTestCase):
@@ -666,6 +797,26 @@ class TestFanartAndTheAudioDBService(IsolatedTestCase):
             "https://fanart.tv/cover.jpg", timeout=12.0
         )
 
+    @patch("sonora.services.theaudiodb.SESSION.get")
+    def test_fetch_artist_images_negative_caches_missing_artist(
+        self, mock_get: MagicMock
+    ) -> None:
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {"artists": None}
+        mock_get.return_value = empty_resp
+
+        self.assertEqual(fetch_artist_images("Missing Artist"), (None, None))
+        self.assertEqual(fetch_artist_images("Missing Artist"), (None, None))
+        mock_get.assert_called_once()
+
+    @patch("sonora.services.fanart.SESSION.get")
+    def test_fetch_fanart_album_negative_caches_404(self, mock_get: MagicMock) -> None:
+        mock_get.return_value = MagicMock(status_code=404)
+
+        self.assertIsNone(fetch_fanart_album(MBID, api_key="test_key"))
+        self.assertIsNone(fetch_fanart_album(MBID, api_key="test_key"))
+        mock_get.assert_called_once()
+
 
 class TestLastfmService(IsolatedTestCase):
     @patch("sonora.services.lastfm.SESSION.get")
@@ -706,3 +857,19 @@ class TestLastfmService(IsolatedTestCase):
         for debug_call in mock_log_debug.call_args_list:
             self.assertNotIn("SECRET_KEY_123", str(debug_call))
         self.assertIn("HTTP 500", mock_log_debug.call_args.args[0])
+
+    @patch("sonora.services.lastfm.SESSION.get")
+    def test_fetch_lastfm_tags_negative_caches_track_not_found(
+        self, mock_get: MagicMock
+    ) -> None:
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"error": 6, "message": "Track not found"}
+        mock_get.return_value = resp
+
+        self.assertEqual(
+            fetch_lastfm_tags("Artist", title="Unknown", api_key="test_key"), []
+        )
+        self.assertEqual(
+            fetch_lastfm_tags("Artist", title="Unknown", api_key="test_key"), []
+        )
+        mock_get.assert_called_once()

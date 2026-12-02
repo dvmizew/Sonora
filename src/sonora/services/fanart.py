@@ -77,6 +77,8 @@ def _fetch_artwork_urls(
     cached = get_cached_api(cache_key)
     if isinstance(cached, dict):
         return {field: tuple(cached.get(field, ())) for field in fields}
+    if cached == "":
+        return None
     headers = {"api-key": effective_api_key}
     if effective_client_key:
         headers["client-key"] = effective_client_key
@@ -86,6 +88,7 @@ def _fetch_artwork_urls(
             f"{_BASE_URL}/{section}{identifier}", headers=headers, timeout=10
         )
         if response.status_code == 404:
+            set_cached_api(cache_key, None)
             return None
         response.raise_for_status()
         payload = require_api_object(response.json(), "Fanart response")

@@ -52,8 +52,12 @@ def fetch_lastfm_tags(
             error_code = payload.get("error")
             if error_code:
                 LOG.debug(f"Last.fm API error: {payload.get('message', '')}")
-                if error_code in (6, 7) and "mbid" in identity:
+                if error_code in (6, 7) and "mbid" in identity and len(queries) > 1:
                     continue
+                if error_code == 6:
+                    set_cached_api(query_key, [])
+                    if query_key != cache_key:
+                        set_cached_api(cache_key, [])
                 return []
             top_tags = require_api_object(payload.get("toptags"), "Last.fm top tags")
             tags = require_api_records(top_tags.get("tag", []), "Last.fm tag records")

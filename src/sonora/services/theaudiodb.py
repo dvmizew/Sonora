@@ -30,6 +30,8 @@ def fetch_artist_images(
     cached = get_cached_api(cache_key)
     if isinstance(cached, tuple) and len(cached) == 2:
         return cached
+    if cached == "":
+        return None, None
 
     thumbnail_bytes: bytes | None = None
     banner_bytes: bytes | None = None
@@ -81,7 +83,10 @@ def fetch_artist_images(
                 result = (thumbnail_bytes, banner_bytes)
                 if thumbnail_bytes or banner_bytes:
                     set_cached_api(cache_key, result)
+                elif not thumbnail_url and not banner_url:
+                    set_cached_api(cache_key, None)
                 return result
+            set_cached_api(cache_key, None)
     except API_RESPONSE_ERRORS as error:
         LOG.debug(f"TheAudioDB fetch_artist_images failed for {artist_name}: {error}")
     return None, None

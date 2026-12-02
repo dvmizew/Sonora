@@ -335,6 +335,7 @@ def _process_audio_and_save_tags(
     musixmatch_token: str | None = None,
     lyrics_lookup_state: dict[str, Any] | None = None,
     sibling_metadata: Mapping[Path, TrackInfo] | None = None,
+    album_cover_attempted: bool = False,
 ) -> TrackInfo:
     """Computes audio DSP features, fetches lyrics/artwork, and writes updated tags."""
     _update_cuesheet(track_info, file_path, cuesheet_content)
@@ -347,13 +348,12 @@ def _process_audio_and_save_tags(
     )
     cover_image = None
     if not track_info.is_alien:
-        cover_image = (
-            album_cover_path
-            if album_cover_path and album_cover_path.exists()
-            else _update_artwork(
+        if album_cover_path and album_cover_path.exists():
+            cover_image = album_cover_path
+        elif not album_cover_attempted:
+            cover_image = _update_artwork(
                 track_info, file_path, fetch_itunes_art, force=force, dry_run=dry_run
             )
-        )
     _update_lyrics(
         track_info,
         file_path,

@@ -55,6 +55,7 @@ _HOST_LIMITERS = {
 
 
 _MAX_RETRY_DELAY_SECONDS = 3600.0
+_MAX_INLINE_RETRY_DELAY_SECONDS = 15.0
 
 
 def parse_retry_delay(retry_after: str | None, fallback: float) -> float:
@@ -163,16 +164,27 @@ class RetryTransport(httpx.HTTPTransport):
                     )
                     if request.url.host == "lrclib.net":
                         delay += SystemRandom().uniform(0.0, delay * 0.3)
-                    if limiter is not None and not limiter._disabled:
+                    shared_limiter_active = (
+                        limiter is not None and not limiter._disabled
+                    )
+                    if shared_limiter_active:
                         wait_for_provider(request.url.host, 0, defer_seconds=delay)
-                    if delay > 60.0 or attempt >= http_retry_limit - 1:
+                    if attempt >= http_retry_limit - 1:
+                        return response
+                    if delay > _MAX_INLINE_RETRY_DELAY_SECONDS:
+                        if shared_limiter_active:
+                            response.close()
+                            raise ProviderDeferredError(
+                                f"{request.url.host} requested a {delay:.0f}-second cooldown"
+                            )
                         return response
                     response.close()
                     LOG.debug(
                         f"HTTP {response.status_code} for {request.url.host}. "
                         f"Retrying in {delay:.1f}s (attempt {attempt + 1}/{http_retry_limit})..."
                     )
-                    time.sleep(delay)
+                    if not shared_limiter_active:
+                        time.sleep(delay)
                     attempt += 1
                     continue
                 return response

@@ -118,6 +118,9 @@ def fetch_discogs_release_details(
         url = f"https://api.discogs.com/releases/{release_id}"
         headers = {"Authorization": f"Discogs token={user_token}"} if user_token else {}
         response = SESSION.get(url, headers=headers, timeout=10)
+        if response.status_code == 404:
+            set_cached_api(cache_key, None)
+            return None
         if response.status_code != 200:
             return None
         discogs_payload = require_api_object(
@@ -362,6 +365,7 @@ def search_discogs_release(
             discogs_payload.get("results"), "Discogs search results"
         )
         if not results:
+            set_cached_api(cache_key, None)
             return None
 
         best_score = 0.0
@@ -387,13 +391,16 @@ def search_discogs_release(
             LOG.detail(
                 f"Ambiguous Discogs release for {escape(artist)} - {escape(album)}"
             )
+            set_cached_api(cache_key, None)
             return None
         if not best_candidate:
+            set_cached_api(cache_key, None)
             return None
 
         selected_release = best_candidate
         release_id = selected_release.get("id")
         if not release_id:
+            set_cached_api(cache_key, None)
             return None
 
         full_details = fetch_discogs_release_details(release_id, user_token)
@@ -405,6 +412,7 @@ def search_discogs_release(
                 LOG.detail(
                     f"Discogs release track count conflicts with {escape(artist)} - {escape(album)}"
                 )
+                set_cached_api(cache_key, None)
                 return None
             set_cached_api(cache_key, full_details)
             return full_details

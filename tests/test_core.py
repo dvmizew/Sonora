@@ -1787,7 +1787,7 @@ class TestCoreHttpAndRetry(IsolatedTestCase):
         with (
             RetryTransport(max_retries=2) as transport,
             patch.object(_HOST_LIMITERS["lrclib.net"], "wait"),
-            patch("sonora.core.http.wait_for_provider"),
+            patch("sonora.core.http.wait_for_provider") as defer,
             patch.object(httpx.HTTPTransport, "handle_request", side_effect=responses),
             patch("sonora.core.http.SystemRandom") as random,
             patch("time.sleep") as sleep,
@@ -1796,7 +1796,77 @@ class TestCoreHttpAndRetry(IsolatedTestCase):
             response = transport.handle_request(request)
 
         self.assertEqual(response.status_code, 200)
-        sleep.assert_called_once_with(1.0)
+        defer.assert_called_once_with("lrclib.net", 0, defer_seconds=1.0)
+        sleep.assert_not_called()
+
+    def test_retry_transport_defers_long_retry_after_on_shared_provider(self) -> None:
+        import httpx
+
+        from sonora.core.coordination import ProviderDeferredError
+        from sonora.core.http import _HOST_LIMITERS, RetryTransport
+
+        request = httpx.Request("GET", "https://api.discogs.com/releases/1")
+        response = httpx.Response(429, headers={"Retry-After": "60"}, request=request)
+        with (
+            RetryTransport(max_retries=3) as transport,
+            patch.object(RateLimiter, "_disabled", False),
+            patch.object(_HOST_LIMITERS["api.discogs.com"], "wait"),
+            patch.object(
+                httpx.HTTPTransport, "handle_request", return_value=response
+            ) as send,
+            patch("sonora.core.http.wait_for_provider") as defer,
+            patch("sonora.core.http.time.sleep") as sleep,
+            self.assertRaises(ProviderDeferredError),
+        ):
+            transport.handle_request(request)
+
+        send.assert_called_once()
+        defer.assert_called_once_with("api.discogs.com", 0, defer_seconds=60.0)
+        sleep.assert_not_called()
+
+    def test_wait_for_provider_releases_lock_before_sleeping_and_enables_wal(
+        self,
+    ) -> None:
+        import hashlib
+        import sqlite3
+        from contextlib import closing
+
+        from filelock import FileLock
+
+        from sonora.core.coordination import wait_for_provider
+
+        digest = hashlib.sha256(b"example-provider").hexdigest()
+        lock_path = self.test_directory / "coordination" / f"quota-{digest}.lock"
+        db_path = self.test_directory / "coordination" / "rate_limits.db"
+        lock_acquired_during_sleep = False
+
+        def verify_lock_released(_delay: float) -> None:
+            nonlocal lock_acquired_during_sleep
+            with FileLock(str(lock_path), timeout=0):
+                lock_acquired_during_sleep = True
+
+        with (
+            patch(
+                "sonora.core.coordination.get_cache_dir",
+                return_value=self.test_directory,
+            ),
+            patch("sonora.core.coordination.time.time", return_value=100.0),
+            patch(
+                "sonora.core.coordination.time.sleep", side_effect=verify_lock_released
+            ) as sleep,
+        ):
+            self.assertEqual(wait_for_provider("example-provider", 1.0), 0.0)
+            self.assertEqual(wait_for_provider("example-provider", 1.0), 1.0)
+            sleep.assert_called_once_with(1.0)
+            self.assertTrue(lock_acquired_during_sleep)
+
+            with closing(sqlite3.connect(db_path)) as conn:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()
+                self.assertEqual(mode, ("wal",))
+
+            # Deleting the DB file must re-initialize the schema cleanly.
+            db_path.unlink()
+            self.assertEqual(wait_for_provider("example-provider", 1.0), 0.0)
 
     def test_lrclib_stops_after_one_retry_for_repeated_server_errors(self) -> None:
         import httpx

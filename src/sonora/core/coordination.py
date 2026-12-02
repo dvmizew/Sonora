@@ -2,6 +2,7 @@ import functools
 import hashlib
 import inspect
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from contextlib import closing, nullcontext
@@ -18,6 +19,8 @@ _LOOKUP_LOCK_SHARDS = 4096
 _HELD_LOOKUP_LOCKS: ContextVar[frozenset[str]] = ContextVar(
     "held_lookup_locks", default=frozenset()
 )
+_INITIALIZED_QUOTA_DBS: set[str] = set()
+_INITIALIZED_QUOTA_DBS_LOCK = threading.Lock()
 
 
 class ProviderDeferredError(TimeoutError):
@@ -73,36 +76,43 @@ def wait_for_provider(
     directory = get_cache_dir() / "coordination"
     directory.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(provider.encode("utf-8")).hexdigest()
-    with (
-        FileLock(str(directory / f"quota-{digest}.lock"), timeout=180),
-        closing(
-            sqlite3.connect(directory / "rate_limits.db", timeout=10)
-        ) as connection,
-    ):
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS provider_slots (provider TEXT PRIMARY KEY, next_request REAL NOT NULL)"
-        )
-        existing = connection.execute(
-            "SELECT next_request FROM provider_slots WHERE provider = ?",
-            (provider,),
-        ).fetchone()
-        if defer_seconds is not None:
+    db_path = directory / "rate_limits.db"
+    db_key = str(db_path)
+    with FileLock(str(directory / f"quota-{digest}.lock"), timeout=180):
+        db_exists = db_path.exists() and db_path.stat().st_size > 0
+        with _INITIALIZED_QUOTA_DBS_LOCK:
+            needs_init = not db_exists or db_key not in _INITIALIZED_QUOTA_DBS
+        with closing(sqlite3.connect(db_path, timeout=10)) as connection:
+            if needs_init:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS provider_slots (provider TEXT PRIMARY KEY, next_request REAL NOT NULL)"
+                )
+                with _INITIALIZED_QUOTA_DBS_LOCK:
+                    _INITIALIZED_QUOTA_DBS.add(db_key)
+            existing = connection.execute(
+                "SELECT next_request FROM provider_slots WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            now = time.time()
+            if defer_seconds is not None:
+                with connection:
+                    connection.execute(
+                        "INSERT INTO provider_slots VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET next_request = MAX(next_request, excluded.next_request)",
+                        (provider, now + defer_seconds),
+                    )
+                return 0.0
+            slot_time = max(float(existing[0]), now) if existing else now
+            delay = max(0.0, slot_time - now)
+            if delay > 60:
+                raise ProviderDeferredError(
+                    f"{provider} requested a {delay:.0f}-second cooldown"
+                )
             with connection:
                 connection.execute(
-                    "INSERT INTO provider_slots VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET next_request = MAX(next_request, excluded.next_request)",
-                    (provider, time.time() + defer_seconds),
+                    "INSERT INTO provider_slots VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET next_request = excluded.next_request",
+                    (provider, slot_time + interval),
                 )
-            return 0.0
-        delay = max(0.0, float(existing[0]) - time.time()) if existing else 0.0
-        if delay > 60:
-            raise ProviderDeferredError(
-                f"{provider} requested a {delay:.0f}-second cooldown"
-            )
-        if delay > 0:
-            time.sleep(delay)
-        with connection:
-            connection.execute(
-                "INSERT INTO provider_slots VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET next_request = excluded.next_request",
-                (provider, time.time() + interval),
-            )
+    if delay > 0:
+        time.sleep(delay)
     return delay
