@@ -396,7 +396,10 @@ def _search_release_positions_by_title(
 
 
 def _compatible_release_layout(
-    track_info: TrackInfo, release: dict[str, Any] | None
+    track_info: TrackInfo,
+    release: dict[str, Any] | None,
+    *,
+    record_conflict: bool = True,
 ) -> dict[str, Any] | None:
     if not release:
         return None
@@ -417,10 +420,11 @@ def _compatible_release_layout(
         (track_info.total_discs and track_info.total_discs != release_disc_count)
         or (track_info.disc_number and track_info.disc_number > release_disc_count)
     ):
-        track_info.metadata_conflicts["album_sequence"] = (
-            "Provider disc count differs from the local release; "
-            "sequence metadata withheld."
-        )
+        if record_conflict:
+            track_info.metadata_conflicts["album_sequence"] = (
+                "Provider disc count differs from the local release; "
+                "sequence metadata withheld."
+            )
         return None
     return release
 

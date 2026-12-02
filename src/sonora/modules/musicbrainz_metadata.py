@@ -150,8 +150,11 @@ def _resolve_musicbrainz_track_id(
     track_info: TrackInfo,
     album_track_mbids: dict[tuple[int, int], str] | None,
     candidate_rec: dict[str, Any] | None,
-) -> None:
-    """Resolve track MBID via album tracks position mapping or track search."""
+) -> bool:
+    """Resolve track MBID via album tracks position mapping or track search.
+
+    Returns True when a tentative standalone search populated musicbrainz_trackid.
+    """
     album_mbids = album_track_mbids or {}
     disc_num = track_info.disc_number or 1
     potential_mbid = (
@@ -180,12 +183,17 @@ def _resolve_musicbrainz_track_id(
         # Validate a stored recording before searching: artist/title alone cannot
         # distinguish recordings with the same name on different releases.
         mbid = musicbrainz_service.fetch_track_mbid(
-            track_info.artist, track_info.title, track_info.isrc
+            track_info.artist,
+            track_info.title,
+            track_info.isrc,
+            duration=track_info.duration,
         )
         if is_valid_uuid(mbid):
             track_info.musicbrainz_trackid = mbid
             track_info.metadata_sources.pop("musicbrainz_trackid", None)
             LOG.detail(f"   ∟ [MusicBrainz] Found MBID: {mbid[:8]}...")
+            return True
+    return False
 
 
 def _resolve_musicbrainz_album_id(
@@ -193,6 +201,10 @@ def _resolve_musicbrainz_album_id(
     album_mbid: str | None,
     album_mb_release_details: dict[str, Any] | None,
     force: bool = False,
+    *,
+    mb_album_searched: bool = False,
+    target_album_artist: str | None = None,
+    target_album_title: str | None = None,
 ) -> None:
     """Resolve album MBID from release context or catalog search."""
     if is_valid_uuid(album_mbid):
@@ -204,6 +216,15 @@ def _resolve_musicbrainz_album_id(
             track_info.musicbrainz_albumid = str(album_mbid)
     elif not is_valid_uuid(track_info.musicbrainz_albumid):
         search_artist = track_info.album_artist or track_info.artist
+        if (
+            mb_album_searched
+            and target_album_artist
+            and target_album_title
+            and normalize_str(search_artist) == normalize_str(target_album_artist)
+            and normalize_str(track_info.album or "")
+            == normalize_str(target_album_title)
+        ):
+            return
         expected_mediums = track_info.total_discs or (
             1 if track_info.disc_number else None
         )
@@ -283,6 +304,8 @@ def _album_recording_can_replace_stored_id(
 def _fetch_standalone_recording(
     track_info: TrackInfo,
     force: bool = False,
+    *,
+    tentative_track_search: bool = False,
 ) -> dict[str, Any] | None:
     """Fetches standalone recording details from MusicBrainz API with identity verification."""
     if not is_valid_uuid(track_info.musicbrainz_trackid):
@@ -363,6 +386,10 @@ def _fetch_standalone_recording(
             expected_artist, track_info.title, rec_artist, rec_title
         )
     ):
+        if tentative_track_search:
+            track_info.musicbrainz_trackid = None
+            track_info.metadata_sources.pop("musicbrainz_trackid", None)
+            return None
         track_info.metadata_conflicts["musicbrainz_trackid"] = (
             "MusicBrainz recording duration differs from audio; stored identifier "
             "preserved pending recording-version or audio-length verification."
@@ -384,11 +411,14 @@ def _fetch_standalone_recording(
         track_info.metadata_sources.pop("musicbrainz_workid", None)
     if force:
         new_mbid = musicbrainz_service.fetch_track_mbid(
-            track_info.artist, track_info.title, track_info.isrc
+            track_info.artist,
+            track_info.title,
+            track_info.isrc,
+            duration=track_info.duration,
         )
         if is_valid_uuid(new_mbid):
             track_info.musicbrainz_trackid = new_mbid
-            return _fetch_standalone_recording(track_info)
+            return _fetch_standalone_recording(track_info, tentative_track_search=True)
     return None
 
 
@@ -397,6 +427,8 @@ def _fetch_or_extract_mb_recording(
     album_mb_release_details: dict[str, Any] | None,
     candidate_rec: dict[str, Any] | None,
     force: bool = False,
+    *,
+    tentative_track_search: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """
     Extracts recording details from pre-fetched album release details,
@@ -408,7 +440,14 @@ def _fetch_or_extract_mb_recording(
     )
     if release_rec is not None:
         return release_rec, True
-    return _fetch_standalone_recording(track_info, force=force), False
+    return (
+        _fetch_standalone_recording(
+            track_info,
+            force=force,
+            tentative_track_search=tentative_track_search,
+        ),
+        False,
+    )
 
 
 def _should_update_track_artist(
@@ -721,10 +760,18 @@ def _apply_mb_release_metadata(
     if not mb_rel or not isinstance(mb_rel, dict):
         return
 
+    had_identity_conflict = "identity" in track_info.metadata_conflicts
     if _release_edition_conflicts(track_info, mb_rel):
         _rollback_tentative_release()
+        if tentative_album_search and not had_identity_conflict:
+            track_info.metadata_conflicts.pop("identity", None)
         return
-    if _compatible_release_layout(track_info, mb_rel) is None:
+    if (
+        _compatible_release_layout(
+            track_info, mb_rel, record_conflict=not tentative_album_search
+        )
+        is None
+    ):
         _rollback_tentative_release()
         return
 
@@ -878,6 +925,9 @@ def _update_musicbrainz(
     album_mb_release_details: dict[str, Any] | None,
     target_album_artist: str | None = None,
     force: bool = False,
+    *,
+    mb_album_searched: bool = False,
+    target_album_title: str | None = None,
 ) -> None:
     try:
         if _release_edition_conflicts(track_info, album_mb_release_details):
@@ -896,7 +946,9 @@ def _update_musicbrainz(
             return
         title_updated = _fill_missing_title(track_info, candidate_rec)
 
-        _resolve_musicbrainz_track_id(track_info, album_track_mbids, candidate_rec)
+        tentative_track_search = _resolve_musicbrainz_track_id(
+            track_info, album_track_mbids, candidate_rec
+        )
         tentative_album_search = False
         tentative_date: str | None = None
         if "musicbrainz_albumid" in track_info.metadata_conflicts:
@@ -909,7 +961,13 @@ def _update_musicbrainz(
             prior_album_id = track_info.musicbrainz_albumid
             prior_date = track_info.date
             _resolve_musicbrainz_album_id(
-                track_info, album_mbid, album_mb_release_details, force=force
+                track_info,
+                album_mbid,
+                album_mb_release_details,
+                force=force,
+                mb_album_searched=mb_album_searched,
+                target_album_artist=target_album_artist,
+                target_album_title=target_album_title,
             )
             if album_mbid is None and track_info.musicbrainz_albumid != prior_album_id:
                 tentative_album_search = True
@@ -917,7 +975,11 @@ def _update_musicbrainz(
                     tentative_date = track_info.date
 
         recording_details, is_album_rec = _fetch_or_extract_mb_recording(
-            track_info, album_mb_release_details, candidate_rec, force=force
+            track_info,
+            album_mb_release_details,
+            candidate_rec,
+            force=force,
+            tentative_track_search=tentative_track_search,
         )
         if recording_details:
             _apply_mb_recording_metadata(

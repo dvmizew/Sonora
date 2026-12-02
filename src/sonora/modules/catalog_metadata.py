@@ -260,6 +260,7 @@ def _update_itunes(
                 track_info.title,
                 track_id=track_info.itunes_trackid,
                 duration=track_info.duration,
+                advisory=track_info.advisory,
             )
 
         replacing_clean_itunes_id = False
@@ -275,7 +276,7 @@ def _update_itunes(
                     duration=track_info.duration,
                     advisory="Explicit",
                 )
-                if force
+                if (force or not track_info.itunes_trackid)
                 else None
             )
             if (

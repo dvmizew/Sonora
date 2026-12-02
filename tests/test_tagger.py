@@ -4,7 +4,7 @@ import os
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2457,7 +2457,7 @@ class TestTaggingWorkflows(ModuleTestCase):
             return_value=recording_id,
         ) as search:
             _resolve_musicbrainz_track_id(track, None, None)
-        search.assert_called_once_with("Artist", "Song", "USABC2500001")
+        search.assert_called_once_with("Artist", "Song", "USABC2500001", duration=None)
         self.assertEqual(track.musicbrainz_trackid, recording_id)
 
     def test_update_musicbrainz_updates_corrupted_title_via_isrc(self) -> None:
@@ -3597,3 +3597,150 @@ class TestTrackProcessingContracts(IsolatedTestCase):
         self.assertIsNone(normalized.album_artist_sort)
         before = dataclasses.replace(normalized)
         self.assertEqual(normalization.normalize_track_metadata(normalized), before)
+
+    def test_tag_album_folder_runs_independent_singles_folders_concurrently(
+        self,
+    ) -> None:
+        library_root = self.test_directory / "library"
+        files: list[Path] = []
+        for idx in range(4):
+            singles_dir = library_root / f"Artist{idx}" / "Singles"
+            singles_dir.mkdir(parents=True, exist_ok=True)
+            audio = singles_dir / f"track_{idx}.flac"
+            audio.touch()
+            files.append(audio)
+
+        active = 0
+        maximum_active = 0
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_process(file_path: Path, **_kwargs: Any) -> TrackInfo:
+            nonlocal active, maximum_active
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            with suppress(threading.BrokenBarrierError):
+                barrier.wait()
+            with lock:
+                active -= 1
+            return TrackInfo(file_path=file_path, artist="Artist", title=file_path.stem)
+
+        with (
+            patch.object(
+                tagger,
+                "_resolve_album_metadata_context",
+                return_value=tagger._AlbumMetadataContext(),
+            ),
+            patch.object(tagger, "process_single_track", side_effect=fake_process),
+        ):
+            results = tagger.tag_album_folder(
+                library_root,
+                max_threads=4,
+                fetch_bpm=False,
+                fetch_key=False,
+                fetch_replaygain=False,
+                fetch_lyrics=False,
+                fetch_itunes_art=False,
+                force=True,
+                dry_run=True,
+            )
+        self.assertGreater(maximum_active, 1)
+        self.assertEqual([track.file_path for track in results], files)
+
+    def test_single_track_generic_container_skips_album_release_prefetch(self) -> None:
+        singles_dir = self.test_directory / "Artist" / "Singles"
+        singles_dir.mkdir(parents=True, exist_ok=True)
+        audio = singles_dir / "01 - Track.flac"
+        audio.touch()
+        recording = TrackInfo(
+            file_path=audio,
+            artist="Artist",
+            title="Track",
+            album="Single Name",
+        )
+        with (
+            patch.object(metadata, "read_track_metadata", return_value=recording),
+            patch.object(musicbrainz, "search_musicbrainz_release") as mb_search,
+            patch.object(deezer, "fetch_deezer_album_details") as deezer_fetch,
+            patch.object(itunes, "fetch_itunes_album_details") as itunes_fetch,
+            patch.object(art, "process_album_cover_art") as cover_art,
+        ):
+            context = tagger._resolve_album_metadata_context(
+                singles_dir,
+                [audio],
+                discogs_user_token=None,
+                fetch_itunes_art=True,
+                force=False,
+                dry_run=True,
+            )
+        self.assertFalse(context.has_album_context)
+        self.assertEqual(context.track_metadata, {audio: recording})
+        mb_search.assert_not_called()
+        deezer_fetch.assert_not_called()
+        itunes_fetch.assert_not_called()
+        cover_art.assert_not_called()
+
+    def test_album_context_deduplicates_cover_art_and_mb_album_search(self) -> None:
+        album_dir = self.test_directory / "Artist - Album"
+        album_dir.mkdir(parents=True, exist_ok=True)
+        audio = album_dir / "01 - Song.flac"
+        audio.touch()
+        recording = TrackInfo(
+            file_path=audio,
+            artist="Artist",
+            title="Song",
+            album="Album",
+            album_artist="Artist",
+        )
+        with (
+            patch.object(metadata, "read_track_metadata", return_value=recording),
+            patch.object(
+                musicbrainz, "search_musicbrainz_release", return_value=None
+            ) as mb_search,
+            patch.object(deezer, "fetch_deezer_album_details", return_value=None),
+            patch.object(itunes, "fetch_itunes_album_details", return_value=None),
+            patch.object(
+                art, "process_album_cover_art", return_value=None
+            ) as cover_art,
+        ):
+            context = tagger._resolve_album_metadata_context(
+                album_dir,
+                [audio],
+                discogs_user_token=None,
+                fetch_itunes_art=True,
+                force=False,
+                dry_run=True,
+            )
+        self.assertTrue(context.mb_album_searched)
+        self.assertTrue(context.cover_attempted)
+        self.assertEqual(mb_search.call_count, 1)
+        self.assertEqual(cover_art.call_count, 1)
+
+        with (
+            patch.object(
+                artist_resolution, "resolve_artist_name", return_value="Artist"
+            ),
+            patch.object(musicbrainz, "fetch_track_mbid", return_value=None),
+            patch.object(
+                musicbrainz, "search_musicbrainz_release", return_value=None
+            ) as track_mb_search,
+            patch.object(itunes, "fetch_itunes_track_metadata", return_value=None),
+            patch.object(deezer, "fetch_deezer_track_details", return_value=None),
+            patch.object(
+                track_processing, "_update_artwork", return_value=None
+            ) as track_artwork,
+            patch.object(tagger, "_update_shazam"),
+            patch.object(tagger, "_update_theaudiodb"),
+        ):
+            tagger.process_single_track(
+                audio,
+                fetch_bpm=False,
+                fetch_key=False,
+                fetch_lyrics=False,
+                fetch_itunes_art=True,
+                dry_run=True,
+                album_context=context,
+            )
+        track_mb_search.assert_not_called()
+        track_artwork.assert_not_called()

@@ -5227,7 +5227,7 @@ class TestReportMismatchRegressions(AudioRegressionTestCase):
                 musicbrainz_metadata._fetch_standalone_recording(recording, force=True)
             )
         self.assertEqual(fetch.call_count, 2)
-        search.assert_called_once_with("Alpha", "Original Song", None)
+        search.assert_called_once_with("Alpha", "Original Song", None, duration=None)
         self.assertIsNone(recording.musicbrainz_trackid)
 
     def test_standalone_matching_identity_and_missing_identity_with_isrc_are_accepted(
@@ -5951,3 +5951,202 @@ class TestRecordingIdentifierValidation(IsolatedTestCase):
                 force=True,
             )
         self.assertEqual(mb_track.date, "2019-01-01")
+
+    def test_update_itunes_passes_advisory_and_falls_back_to_explicit_without_force(
+        self,
+    ) -> None:
+        track = TrackInfo(
+            Path("song.flac"),
+            artist="Artist",
+            title="Song",
+            duration=200.0,
+            advisory="Explicit",
+        )
+        cleaned_payload = {
+            "artist": "Artist",
+            "title": "Song",
+            "duration": 200.0,
+            "explicitness": "cleaned",
+            "itunes_trackid": "111",
+        }
+        explicit_payload = {
+            "artist": "Artist",
+            "title": "Song",
+            "duration": 200.0,
+            "explicitness": "explicit",
+            "advisory": "Explicit",
+            "itunes_trackid": "222",
+            "genre": "Hip-Hop/Rap",
+        }
+        with patch.object(
+            itunes,
+            "fetch_itunes_track_metadata",
+            side_effect=[cleaned_payload, explicit_payload],
+        ) as fetch:
+            catalog_metadata._update_itunes(track, force=False)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args_list[0].kwargs["advisory"], "Explicit")
+        self.assertEqual(fetch.call_args_list[1].kwargs["advisory"], "Explicit")
+        self.assertEqual(track.itunes_trackid, "222")
+        self.assertNotIn("itunes_trackid", track.metadata_conflicts)
+
+    def test_tentative_mb_release_layout_rejection_omits_album_sequence_conflict(
+        self,
+    ) -> None:
+        track = TrackInfo(
+            Path("song.flac"),
+            artist="Artist",
+            title="Song",
+            album="Album",
+            disc_number=1,
+            total_discs=2,
+        )
+        with (
+            patch.object(musicbrainz, "fetch_track_mbid", return_value=None),
+            patch.object(
+                musicbrainz,
+                "search_musicbrainz_release",
+                return_value={"id": MBID, "title": "Album", "date": "2020-05-01"},
+            ),
+            patch.object(
+                musicbrainz,
+                "fetch_musicbrainz_release_details",
+                return_value={
+                    "title": "Album",
+                    "album_artist": "Artist",
+                    "total_discs": 1,
+                },
+            ),
+        ):
+            musicbrainz_metadata._update_musicbrainz(track, None, None, None)
+        self.assertIsNone(track.musicbrainz_albumid)
+        self.assertIsNone(track.date)
+        self.assertNotIn("album_sequence", track.metadata_conflicts)
+
+        stored_track = TrackInfo(
+            Path("song.flac"),
+            artist="Artist",
+            title="Song",
+            album="Album",
+            disc_number=1,
+            total_discs=2,
+            musicbrainz_albumid=MBID,
+        )
+        with patch.object(
+            musicbrainz,
+            "fetch_musicbrainz_release_details",
+            return_value={
+                "title": "Album",
+                "album_artist": "Artist",
+                "total_discs": 1,
+            },
+        ):
+            musicbrainz_metadata._apply_mb_release_metadata(
+                stored_track, None, None, tentative_album_search=False
+            )
+        self.assertIn("album_sequence", stored_track.metadata_conflicts)
+
+    def test_tentative_mb_track_search_duration_mismatch_clears_mbid_without_conflict(
+        self,
+    ) -> None:
+        track = TrackInfo(
+            Path("song.flac"),
+            artist="Artist",
+            title="Song",
+            duration=200.0,
+        )
+        with (
+            patch.object(musicbrainz, "fetch_track_mbid", return_value=MBID) as search,
+            patch.object(musicbrainz, "search_musicbrainz_release", return_value=None),
+            patch.object(
+                musicbrainz,
+                "fetch_musicbrainz_recording_details",
+                return_value={"artist": "Artist", "title": "Song", "duration": 260.0},
+            ),
+        ):
+            musicbrainz_metadata._update_musicbrainz(track, None, None, None)
+        search.assert_called_once_with("Artist", "Song", None, duration=200.0)
+        self.assertIsNone(track.musicbrainz_trackid)
+        self.assertNotIn("musicbrainz_trackid", track.metadata_conflicts)
+
+    def test_tentative_mb_release_edition_conflict_rolls_back_without_identity_abort(
+        self,
+    ) -> None:
+        track = TrackInfo(
+            Path("song.flac"),
+            artist="Artist",
+            title="Song",
+            album="Album",
+            advisory="Explicit",
+        )
+        with (
+            patch.object(musicbrainz, "fetch_track_mbid", return_value=None),
+            patch.object(
+                musicbrainz,
+                "search_musicbrainz_release",
+                return_value={"id": MBID, "title": "Album", "date": "2020-05-01"},
+            ),
+            patch.object(
+                musicbrainz,
+                "fetch_musicbrainz_release_details",
+                return_value={
+                    "title": "Album",
+                    "album_artist": "Artist",
+                    "disambiguation": "clean",
+                },
+            ),
+        ):
+            musicbrainz_metadata._update_musicbrainz(track, None, None, None)
+        self.assertIsNone(track.musicbrainz_albumid)
+        self.assertIsNone(track.date)
+        self.assertNotIn("identity", track.metadata_conflicts)
+
+    def test_merge_provider_proposals_treats_reordered_featured_artists_as_agreement(
+        self,
+    ) -> None:
+        recording = TrackInfo(Path("song.flac"), artist="Primary", title="Song")
+        proposals = [
+            metadata_merge.MetadataProposal(
+                {"featured_artists": ("Ohana Bam, Lafa Taylor", "Deezer")}, {}
+            ),
+            metadata_merge.MetadataProposal(
+                {"featured_artists": ("Lafa Taylor, Ohana Bam", "iTunes")}, {}
+            ),
+        ]
+        metadata_merge.merge_provider_proposals(recording, proposals)
+        self.assertNotIn("featured_artists", recording.metadata_conflicts)
+        self.assertEqual(recording.featured_artists, "Lafa Taylor, Ohana Bam")
+
+        existing = TrackInfo(
+            Path("song.flac"),
+            artist="Primary",
+            title="Song",
+            featured_artists="Ohana Bam, Lafa Taylor",
+        )
+        metadata_merge.merge_provider_proposals(
+            existing,
+            [
+                metadata_merge.MetadataProposal(
+                    {"featured_artists": ("Lafa Taylor, Ohana Bam", "iTunes")}, {}
+                )
+            ],
+        )
+        self.assertNotIn("featured_artists", existing.metadata_conflicts)
+        self.assertEqual(existing.featured_artists, "Ohana Bam, Lafa Taylor")
+
+        expanded = TrackInfo(
+            Path("song.flac"),
+            artist="Primary",
+            title="Song",
+            featured_artists="Ohana Bam",
+        )
+        metadata_merge.merge_provider_proposals(
+            expanded,
+            [
+                metadata_merge.MetadataProposal(
+                    {"featured_artists": ("Ohana Bam, Lafa Taylor", "iTunes")}, {}
+                )
+            ],
+        )
+        self.assertIn("featured_artists", expanded.metadata_conflicts)
+        self.assertEqual(expanded.featured_artists, "Ohana Bam")

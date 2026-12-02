@@ -5,7 +5,10 @@ from typing import Any
 from rich.markup import escape
 
 from sonora.audio import key as key_module
-from sonora.core.artists import normalize_featured_artists
+from sonora.core.artists import (
+    extract_featured_artist_tokens,
+    normalize_featured_artists,
+)
 from sonora.core.cache import api_cache_session
 from sonora.core.logger import LOG
 from sonora.core.models import MetadataSource, TrackInfo
@@ -128,6 +131,19 @@ def merge_provider_proposals(
             _merge_provider_field(recording, candidates, name)
 
 
+def _featured_artist_tokens(
+    value: object, primary_artist: str | None
+) -> frozenset[str]:
+    if not isinstance(value, str):
+        return frozenset()
+    return frozenset(
+        normalize_str(token)
+        for token in extract_featured_artist_tokens(
+            value, primary_artist=primary_artist
+        )
+    )
+
+
 def _merge_provider_field(
     recording: TrackInfo,
     candidates: list[tuple[object, MetadataSource | None]],
@@ -135,18 +151,18 @@ def _merge_provider_field(
 ) -> None:
     original = getattr(recording, field_name)
     original_source = recording.metadata_sources.get(field_name)
-    if (
-        field_name == "featured_artists"
-        and original
-        and any(
-            value != original and source is not None for value, source in candidates
-        )
-    ):
-        recording.metadata_conflicts[field_name] = (
-            "Provider expansion of existing featured credits requires "
-            "artist identity verification; existing credits preserved."
-        )
-        return
+    if field_name == "featured_artists" and original:
+        original_tokens = _featured_artist_tokens(original, recording.artist)
+        if any(
+            _featured_artist_tokens(value, recording.artist) != original_tokens
+            and source is not None
+            for value, source in candidates
+        ):
+            recording.metadata_conflicts[field_name] = (
+                "Provider expansion of existing featured credits requires "
+                "artist identity verification; existing credits preserved."
+            )
+            return
     # Catalog agreement on a clean edition does not verify the local audio's edition.
     if (
         field_name == "advisory"
@@ -165,10 +181,18 @@ def _merge_provider_field(
         "Tidal",
     }:
         candidates.append((original, original_source))
-    distinct = {
-        normalize_str(value) if isinstance(value, str) else value
-        for value, _ in candidates
-    }
+    if field_name == "featured_artists":
+        distinct: set[object] = {
+            _featured_artist_tokens(value, recording.artist)
+            if isinstance(value, str)
+            else value
+            for value, _ in candidates
+        }
+    else:
+        distinct = {
+            normalize_str(value) if isinstance(value, str) else value
+            for value, _ in candidates
+        }
     if len(distinct) > 1:
         if field_name in {"date", "original_date"}:
             dates: list[tuple[str | None, MetadataSource | None]] = [
@@ -190,7 +214,37 @@ def _merge_provider_field(
         recording.metadata_conflicts[field_name] = description
         LOG.detail(f"{escape(recording.file_path.name)}: {escape(description)}")
         return
-    candidate_value, candidate_source = candidates[0]
+    if field_name == "featured_artists":
+        existing_tokens = (
+            _featured_artist_tokens(original, recording.artist)
+            if isinstance(original, str) and original
+            else None
+        )
+        matching_original = (
+            next(
+                ((value, source) for value, source in candidates if value == original),
+                None,
+            )
+            if existing_tokens is not None
+            else None
+        )
+        if matching_original is not None:
+            candidate_value, candidate_source = matching_original
+        elif existing_tokens is not None and any(
+            isinstance(value, str)
+            and _featured_artist_tokens(value, recording.artist) == existing_tokens
+            for value, _ in candidates
+        ):
+            candidate_value, candidate_source = original, original_source
+        else:
+            candidate_value, candidate_source = min(
+                candidates,
+                key=lambda item: (
+                    normalize_str(item[0]) if isinstance(item[0], str) else ""
+                ),
+            )
+    else:
+        candidate_value, candidate_source = candidates[0]
     setattr(recording, field_name, candidate_value)
     if candidate_source is not None:
         recording.metadata_sources[field_name] = candidate_source

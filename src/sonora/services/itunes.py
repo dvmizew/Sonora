@@ -29,7 +29,7 @@ def search_itunes(
     Search iTunes Search API for album or track metadata.
     """
     query_term = f"{artist} {term}".strip()
-    limit = 25 if entity == "album" else 5
+    limit = 25 if entity == "album" else 15
     cache_key = f"itunes:{normalize_str(artist)}:{normalize_str(term)}:{entity}:{country.upper()}:{limit}"
     cached = get_cached_api(cache_key)
     if isinstance(cached, list):

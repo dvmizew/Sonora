@@ -157,6 +157,15 @@ def _score_musicbrainz_candidate(
         )
     ):
         return 0.0
+    if (
+        {"explicit", "uncensored"}.intersection(edition_tokens)
+        and expected_advisory != "Explicit"
+        and not any(
+            marker in album.casefold()
+            for marker in ("(explicit)", "(uncensored)", "[explicit]", "[uncensored]")
+        )
+    ):
+        return 0.0
 
     for kw in (
         "chopped",
@@ -171,7 +180,11 @@ def _score_musicbrainz_candidate(
 
     if not disambig:
         score += 15.0
-    elif disambig in ("clean", "explicit", "digital", "deluxe"):
+    elif (
+        disambig in ("digital", "deluxe")
+        or (disambig == "explicit" and expected_advisory == "Explicit")
+        or (disambig == "clean" and expected_advisory != "Explicit")
+    ):
         score += 10.0
 
     if expected_track_count is not None and expected_track_count > 0:
@@ -193,7 +206,7 @@ def _score_musicbrainz_candidate(
             if candidate_med_count == expected_medium_count:
                 score += 25.0
             else:
-                score -= 30.0
+                score -= 50.0
 
     medium_list = release.get("medium-list")
     if isinstance(medium_list, list) and medium_list:
@@ -298,16 +311,20 @@ def search_musicbrainz_release(
             if previous is None or score > previous[0]:
                 candidates[release_id] = score, release
 
-    # Batch strategy: Check artist discography cache first
-    discography = fetch_artist_discography(artist)
     album_lower = normalize_str(album)
-    for release in discography:
-        release_title_value = release.get("title", "")
-        release_title = normalize_str(str(release_title_value))
-        if release_title == album_lower or (
-            album_lower in release_title and len(album_lower) >= 4
-        ):
-            consider(release)
+
+    def consider_discography(discography_releases: list[dict[str, object]]) -> None:
+        for release in discography_releases:
+            release_title_value = release.get("title", "")
+            release_title = normalize_str(str(release_title_value))
+            if release_title == album_lower or (
+                album_lower in release_title and len(album_lower) >= 4
+            ):
+                consider(release)
+
+    cached_discography = get_cached_api(f"mb_discography:{normalize_str(artist)}")
+    if isinstance(cached_discography, list):
+        consider_discography(cached_discography)
 
     try:
         result = _call_musicbrainz(
@@ -344,6 +361,9 @@ def search_musicbrainz_release(
             for release in alt_releases:
                 consider(release)
 
+        if not candidates and not isinstance(cached_discography, list):
+            consider_discography(fetch_artist_discography(artist))
+
         ranked = sorted(candidates.values(), key=lambda entry: entry[0], reverse=True)
         target_release = ranked[0][1] if ranked else None
         if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
@@ -371,8 +391,44 @@ def search_musicbrainz_release(
         return None
 
 
+_NON_CANONICAL_RECORDING_TOKENS = frozenset(
+    {
+        "djmix",
+        "live",
+        "karaoke",
+        "instrumental",
+        "acapella",
+        "commentary",
+        "chopped",
+        "clean",
+        "cleaned",
+        "censored",
+    }
+)
+
+
+def _has_unrequested_recording_disambiguation(disambig: str, title: str) -> bool:
+    if not disambig:
+        return False
+    title_norm = normalize_str(title)
+    title_tokens = set(title_norm.split())
+    if (
+        "dj mix" in disambig
+        and "dj mix" not in title_norm
+        and "djmix" not in title_tokens
+    ):
+        return True
+    disambig_tokens = set(disambig.split())
+    return bool((_NON_CANONICAL_RECORDING_TOKENS & disambig_tokens) - title_tokens)
+
+
 @coalesce_lookup
-def fetch_track_mbid(artist: str, title: str, isrc: str | None = None) -> str | None:
+def fetch_track_mbid(
+    artist: str,
+    title: str,
+    isrc: str | None = None,
+    duration: float | None = None,
+) -> str | None:
     cleaned_title = clean_title(title)
     searches = []
     if isrc and isrc.strip():
@@ -392,6 +448,7 @@ def fetch_track_mbid(artist: str, title: str, isrc: str | None = None) -> str | 
             {"artist": artist, "recording": cleaned_title},
         )
     )
+    duration_tolerance = max(8.0, get_config().single_duration_tolerance_seconds)
     try:
         for cache_key, query in searches:
             cached = get_cached_api(cache_key)
@@ -421,8 +478,20 @@ def fetch_track_mbid(artist: str, title: str, isrc: str | None = None) -> str | 
             if not records:
                 continue
 
-            scores: dict[str, float] = {}
+            scores: dict[str, tuple[float, int]] = {}
             for recording in records:
+                disambig = normalize_str(str(recording.get("disambiguation") or ""))
+                if _has_unrequested_recording_disambiguation(disambig, title):
+                    continue
+                if duration is not None:
+                    rec_length_ms = safe_float(recording.get("length"))
+                    if (
+                        rec_length_ms is not None
+                        and rec_length_ms > 0
+                        and abs((rec_length_ms / 1000.0) - duration)
+                        > duration_tolerance
+                    ):
+                        continue
                 credits = recording.get("artist-credit", [])
                 recording_artist = (
                     "".join(
@@ -443,7 +512,10 @@ def fetch_track_mbid(artist: str, title: str, isrc: str | None = None) -> str | 
                 )
                 recording_id = str(recording.get("id") or "")
                 if score > 0 and is_valid_uuid(recording_id):
-                    scores[recording_id] = max(score, scores.get(recording_id, 0))
+                    candidate_rank = (score, 1 if not disambig else 0)
+                    previous = scores.get(recording_id)
+                    if previous is None or candidate_rank > previous:
+                        scores[recording_id] = candidate_rank
             ranked = sorted(scores, key=scores.__getitem__, reverse=True)
             if not ranked:
                 if query.get("isrc"):
