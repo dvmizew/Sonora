@@ -1,6 +1,7 @@
 import contextlib
 import os
 import re
+import shutil
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -466,6 +467,7 @@ def organize_library_singles(
     max_threads: int = 4,
     failures: list[str] | None = None,
     updated_playlists: list[Path] | None = None,
+    by_artist: bool = False,
 ) -> int:
     """Move standalone tracks into release folders at the selected destination."""
     if not source_dir.exists():
@@ -478,6 +480,11 @@ def organize_library_singles(
     removed_dupes = 0
     all_audio_files = find_audio_files(source_dir, recursive=True)
     if not all_audio_files:
+        if not dry_run:
+            cleanup_empty_dirs(
+                source_dir,
+                target_singles_dir=None if by_artist else target_singles_dir,
+            )
         return 0
 
     folder_files = group_files_by_parent(all_audio_files)
@@ -485,6 +492,16 @@ def organize_library_singles(
     singles_to_process: list[tuple[Path, TrackInfo]] = []
     playlist_renames: dict[Path, Path] = {}
     reserved_targets: set[Path] = set()
+    moved_source_dirs: set[Path] = set()
+    existing_artist_dirs: dict[str, str] = (
+        {
+            entry.name.casefold(): entry.name
+            for entry in target_singles_dir.iterdir()
+            if entry.is_dir()
+        }
+        if by_artist and target_singles_dir.is_dir()
+        else {}
+    )
 
     with create_progress() as progress:
         task_scan = progress.add_task(
@@ -585,11 +602,22 @@ def organize_library_singles(
             for path, track_info in singles_to_process:
                 try:
                     wait_if_paused()
+                    primary_artist = get_primary_artist(
+                        track_info.album_artist or track_info.artist
+                    )
+                    if by_artist:
+                        canonical_artist = existing_artist_dirs.setdefault(
+                            primary_artist.casefold(), primary_artist
+                        )
+                        track_target_singles_dir = (
+                            target_singles_dir / canonical_artist / "Singles"
+                        )
+                    else:
+                        track_target_singles_dir = target_singles_dir
                     target_file = _resolve_single_target_file(
-                        path, track_info, target_singles_dir
+                        path, track_info, track_target_singles_dir
                     )
                     already_at_target = path.resolve() == target_file.resolve()
-                    primary_artist = get_primary_artist(track_info.artist)
                     track_identity_key = f"{normalize_str(primary_artist)} - {normalize_str(clean_title(track_info.title))}"
                     should_skip, dup_count = _handle_single_deduplication(
                         path,
@@ -661,6 +689,30 @@ def organize_library_singles(
 
                     playlist_renames[path] = target_file
                     reserved_targets.add(target_file)
+                    moved_source_dirs.add(path.parent)
+                    if by_artist and not dry_run:
+                        artist_dst_dir = track_target_singles_dir.parent
+                        artist_src_dir = (
+                            path.parent.parent
+                            if path.parent.name.lower() in ("singles", "single")
+                            else path.parent
+                        )
+                        if (
+                            artist_src_dir != artist_dst_dir
+                            and artist_src_dir != source_dir
+                            and artist_src_dir.is_dir()
+                        ):
+                            for art_name in (
+                                "artist.jpg",
+                                "banner.jpg",
+                                "fanart.jpg",
+                                "logo.png",
+                            ):
+                                src_art = artist_src_dir / art_name
+                                dst_art = artist_dst_dir / art_name
+                                if src_art.is_file() and not dst_art.exists():
+                                    with contextlib.suppress(OSError):
+                                        shutil.copy2(src_art, dst_art)
                     relocate_companion_lyrics(
                         path, target_file, dry_run=dry_run, sidecars=companion_lyrics
                     )
@@ -710,7 +762,11 @@ def organize_library_singles(
         LOG.detail(f"{action} {removed_dupes} duplicate single(s).")
 
     if not dry_run:
-        cleanup_empty_dirs(source_dir, target_singles_dir=target_singles_dir)
+        cleanup_empty_dirs(
+            source_dir,
+            target_singles_dir=None if by_artist else target_singles_dir,
+            moved_source_dirs=moved_source_dirs,
+        )
 
     return moved_count
 
@@ -932,10 +988,22 @@ def consolidate_duplicate_artist_dirs(
     return consolidated_count
 
 
-def cleanup_empty_dirs(path: Path, target_singles_dir: Path | None = None) -> int:
+def cleanup_empty_dirs(
+    path: Path,
+    target_singles_dir: Path | None = None,
+    moved_source_dirs: set[Path] | None = None,
+) -> int:
     removed_count = 0
     if not path.is_dir():
         return 0
+    vacated_ancestors: set[Path] = set()
+    if moved_source_dirs:
+        root_resolved = path.resolve()
+        for src_dir in moved_source_dirs:
+            current = src_dir.resolve()
+            while current != root_resolved and root_resolved in current.parents:
+                vacated_ancestors.add(current)
+                current = current.parent
     for child in sorted(path.rglob("*"), reverse=True):
         if not child.is_dir():
             continue
@@ -953,11 +1021,14 @@ def cleanup_empty_dirs(path: Path, target_singles_dir: Path | None = None) -> in
         ):
             continue
         try:
+            is_vacated = child.resolve() in vacated_ancestors
             if (
-                is_in_singles_hierarchy(child)
-                and child.name.lower() not in ("singles", "single")
-                and not find_audio_files(child)
-            ):
+                (
+                    is_in_singles_hierarchy(child)
+                    and child.name.lower() not in ("singles", "single")
+                )
+                or is_vacated
+            ) and not find_audio_files(child, recursive=True):
                 for orphan in list(child.iterdir()):
                     if orphan.is_file() and orphan.suffix.lower() in (
                         ".jpg",

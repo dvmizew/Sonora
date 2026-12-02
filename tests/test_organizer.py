@@ -525,6 +525,86 @@ class TestOrganizationWorkflows(ModuleTestCase):
             )
         self.assertGreater(maximum, 1)
 
+    def test_organize_by_artist_groups_singles_and_cleans_vacated_artwork_dirs(
+        self,
+    ) -> None:
+        source = self.tmp_path / "by-artist-lib"
+        existing_artist = source / "IAN"
+        existing_artist.mkdir(parents=True)
+
+        messy_dir = source / "Rvssian, Future, Lil Baby" / "Singles"
+        messy_dir.mkdir(parents=True)
+        track_a = messy_dir / "01 - M&M.flac"
+        track_a.write_bytes(b"audio-a")
+        (messy_dir / "cover.jpg").write_bytes(b"cover")
+        (messy_dir.parent / "artist.jpg").write_bytes(b"artist-art")
+
+        ian_dir = source / "Ian, Azteca" / "Singles"
+        ian_dir.mkdir(parents=True)
+        track_b = ian_dir / "01 - Player.flac"
+        track_b.write_bytes(b"audio-b")
+        (ian_dir / "cover.jpg").write_bytes(b"cover")
+
+        def read_file(file_path: Path) -> tuple[Path, TrackInfo]:
+            if file_path == track_a:
+                return (
+                    file_path,
+                    TrackInfo(
+                        file_path,
+                        artist="Rvssian, Future, Lil Baby",
+                        album_artist="Rvssian, Future, Lil Baby",
+                        title="M&M",
+                        album="M&M",
+                        track_number=1,
+                        total_tracks=1,
+                    ),
+                )
+            return (
+                file_path,
+                TrackInfo(
+                    file_path,
+                    artist="Ian, Azteca",
+                    album_artist="Ian, Azteca",
+                    title="Player",
+                    album="Player",
+                    track_number=1,
+                    total_tracks=1,
+                ),
+            )
+
+        with patch("sonora.modules.organizer._read_file_info", side_effect=read_file):
+            moved = organize_library_singles(
+                source, source, dry_run=False, max_threads=1, by_artist=True
+            )
+        self.assertEqual(moved, 2)
+        self.assertTrue(
+            (
+                source
+                / "Rvssian"
+                / "Singles"
+                / "Rvssian, Future, Lil Baby - M&M"
+                / "01 - M&M.flac"
+            ).exists()
+        )
+        self.assertTrue((source / "Rvssian" / "artist.jpg").exists())
+        self.assertTrue(
+            (
+                source / "IAN" / "Singles" / "Ian, Azteca - Player" / "01 - Player.flac"
+            ).exists()
+        )
+        # Vacated multi-artist directories (including leftover Singles/cover.jpg) are removed
+        self.assertFalse((source / "Rvssian, Future, Lil Baby").exists())
+        self.assertFalse((source / "Ian, Azteca").exists())
+
+    def test_rename_cleans_up_empty_directories(self) -> None:
+        source = self.tmp_path / "rename-empty-dirs"
+        empty_nested = source / "Empty Artist" / "Singles"
+        empty_nested.mkdir(parents=True)
+        rename_directory_files(source, dry_run=True, max_threads=1)
+        self.assertTrue(empty_nested.exists())
+        rename_directory_files(source, dry_run=False, max_threads=1)
+        self.assertFalse((source / "Empty Artist").exists())
+
     def test_artist_consolidation_preserves_root_and_moved_playlist_references(
         self,
     ) -> None:
@@ -1623,6 +1703,16 @@ class TestAssetPreservationRegressions(AudioRegressionTestCase):
             find_companion_lyrics(self.root / "track.flac", track_number=1),
             [self.root / "01 - Correct.lrc"],
         )
+        # In a multi-track Singles folder, track_number=1 must never steal another single's .lrc
+        singles_dir = self.root / "Singles"
+        singles_dir.mkdir()
+        (singles_dir / "01 - Alpha.flac").touch()
+        (singles_dir / "01 - Alpha.lrc").touch()
+        (singles_dir / "01 - Beta.flac").touch()
+        self.assertEqual(
+            find_companion_lyrics(singles_dir / "01 - Beta.flac", track_number=1),
+            [],
+        )
 
     def test_enhanced_timestamps_validate_duration(self) -> None:
         self.assertFalse(
@@ -1630,6 +1720,45 @@ class TestAssetPreservationRegressions(AudioRegressionTestCase):
         )
         self.assertTrue(sidecars.is_lyrics_duration_valid("<00:59.00>word", 60))
         self.assertEqual(sidecars.get_lyrics_quality("[00:59]line"), 2)
+        # Overlapping parenthesized backing vocals (Apple Music / TTML Enhanced LRC)
+        self.assertTrue(
+            sidecars.is_lyrics_duration_valid(
+                "[00:36.165]v1: <00:36.165>Young <00:38.896>bobsled "
+                "<00:36.165>(Dead, <00:37.091>dead)<00:39.320>",
+                60,
+            )
+        )
+        # Unsorted main vocal or backing vocal jumping before line start still fail
+        self.assertFalse(
+            sidecars.is_lyrics_duration_valid(
+                "[00:36.00]<00:38.00>second <00:37.00>first", 60
+            )
+        )
+        self.assertFalse(
+            sidecars.is_lyrics_duration_valid(
+                "[00:36.00]<00:36.00>main <00:10.00>(early)<00:11.00>", 60
+            )
+        )
+        # Bilingual Latin + non-Latin lyrics (e.g. English/Arabic collab) are concordant
+        bilingual_lyrics = (
+            "[00:08.00]بتتكلم اه؟ كله عربي عربي عربي عربي عربي\n" * 6
+            + "[00:20.00]Pull up on a PJ and I am dripping in CC\n" * 4
+        )
+        self.assertTrue(
+            sidecars.is_script_concordant(
+                "Mohamed Ramadan, Massari, Future ARABI",
+                bilingual_lyrics,
+                title="ARABI",
+            )
+        )
+        # Predominantly foreign-script lyrics with no substantial Latin verse still fail
+        self.assertFalse(
+            sidecars.is_script_concordant(
+                "Artist English Title",
+                "[00:08.00]بتتكلم اه؟ كله عربي عربي عربي عربي عربي\n" * 6,
+                title="English Title",
+            )
+        )
 
     def test_plain_cache_cannot_satisfy_synced_only(self) -> None:
         with (

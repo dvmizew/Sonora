@@ -426,9 +426,16 @@ def organize(
         Path | None,
         Parameter(
             name=["--target-singles"],
-            help="Destination directory for single tracks (default: <path>/Singles)",
+            help="Destination directory for single tracks (default: <path>/Singles, or <path> with --by-artist)",
         ),
     ] = None,
+    by_artist: Annotated[
+        bool,
+        Parameter(
+            name=["--by-artist"],
+            help="Organize singles into <Primary Artist>/Singles/ folders instead of a flat Singles directory",
+        ),
+    ] = False,
     dry_run: DryRunOpt = False,
     threads: ThreadsOpt = 4,
     json_report: JsonReportOpt = None,
@@ -436,11 +443,16 @@ def organize(
     """
     Organize single tracks into a Singles directory structure.
     """
-    destination_directory = target_singles or (
-        path if path.name.lower() in ("singles", "single") else (path / "Singles")
-    )
+    if by_artist:
+        destination_directory = target_singles or path
+        target_label = f"{destination_directory}/<Artist>/Singles"
+    else:
+        destination_directory = target_singles or (
+            path if path.name.lower() in ("singles", "single") else (path / "Singles")
+        )
+        target_label = str(destination_directory)
     LOG.info(
-        f"Organizing single tracks from {escape(str(path))} to {escape(str(destination_directory))}"
+        f"Organizing single tracks from {escape(str(path))} to {escape(target_label)}"
     )
     interrupted = False
     organized_count = 0
@@ -454,6 +466,7 @@ def organize(
             max_threads=threads,
             failures=failures,
             updated_playlists=updated_playlists,
+            by_artist=by_artist,
         )
     except (KeyboardInterrupt, RuntimeError) as exc:
         if not is_interruption(exc):

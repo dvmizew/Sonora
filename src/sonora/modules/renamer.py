@@ -36,6 +36,7 @@ from sonora.core.sidecars import (
 from sonora.core.text import normalize_str, safe_int, sanitize_name
 from sonora.core.titles import clean_title, strip_corrupt_brackets
 from sonora.modules.normalization import normalize_track_metadata
+from sonora.modules.organizer import cleanup_empty_dirs
 
 
 def sync_lrc_metadata(lrc_path: Path, artist: str, title: str) -> bool:
@@ -522,5 +523,8 @@ def rename_directory_files(
                 resume_workers(pause_stop_event)
                 executor.shutdown(wait=True, cancel_futures=True)
                 raise InterruptedOperationError(report) from None
+
+    if not dry_run:
+        cleanup_empty_dirs(dir_path)
 
     return renamed
