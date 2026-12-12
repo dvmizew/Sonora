@@ -2796,10 +2796,17 @@ class TestCatalogMetadataContracts(IsolatedTestCase):
         self,
     ) -> None:
         recording = dataclasses.replace(self.recording, genre="Rock", rating=8.5)
-        with patch.object(
-            theaudiodb_service,
-            "fetch_theaudiodb_track_details",
-            return_value={"rating": 1, "genre": "Pop", "mood": "Chill"},
+        with (
+            patch.object(
+                catalog,
+                "get_config",
+                return_value=SonoraConfig(enable_theaudiodb=True),
+            ),
+            patch.object(
+                theaudiodb_service,
+                "fetch_theaudiodb_track_details",
+                return_value={"rating": 1, "genre": "Pop", "mood": "Chill"},
+            ),
         ):
             catalog._update_theaudiodb(recording)
         self.assertEqual(
@@ -3268,17 +3275,24 @@ class TestCatalogMetadataContracts(IsolatedTestCase):
             ),
             ("Writer", "Writer", "Producer"),
         )
-        with patch.object(
-            theaudiodb_service,
-            "fetch_theaudiodb_track_details",
-            return_value={
-                "rating": "8.5",
-                "initial_key": "Am",
-                "music_video_url": "https://example.com",
-                "mood": "Chill",
-                "genre": "rock",
-                "description": "Description",
-            },
+        with (
+            patch.object(
+                catalog,
+                "get_config",
+                return_value=SonoraConfig(enable_theaudiodb=True),
+            ),
+            patch.object(
+                theaudiodb_service,
+                "fetch_theaudiodb_track_details",
+                return_value={
+                    "rating": "8.5",
+                    "initial_key": "Am",
+                    "music_video_url": "https://example.com",
+                    "mood": "Chill",
+                    "genre": "rock",
+                    "description": "Description",
+                },
+            ),
         ):
             catalog._update_theaudiodb(self.recording)
         self.assertEqual(
@@ -3296,23 +3310,43 @@ class TestCatalogMetadataContracts(IsolatedTestCase):
         ) as genius:
             catalog._update_genius(self.recording, "fixture")
             genius.assert_called_once()
+        # TheAudioDB is disabled by default to avoid free-tier throttling overhead.
+        with patch.object(
+            theaudiodb_service, "fetch_theaudiodb_track_details", return_value=None
+        ) as disabled_lookup:
+            catalog._update_theaudiodb(self.recording, force=True)
+            disabled_lookup.assert_not_called()
         self.recording.music_video_url = "https://example.com"
         self.recording.mood = "Chill"
         self.recording.initial_key = "Am"
         self.recording.rating = 8.5
         self.recording.comment = "Description"
-        with patch.object(
-            theaudiodb_service, "fetch_theaudiodb_track_details", return_value=None
-        ) as lookup:
+        with (
+            patch.object(
+                catalog,
+                "get_config",
+                return_value=SonoraConfig(enable_theaudiodb=True),
+            ),
+            patch.object(
+                theaudiodb_service, "fetch_theaudiodb_track_details", return_value=None
+            ) as lookup,
+        ):
             catalog._update_theaudiodb(self.recording)
             lookup.assert_not_called()
             catalog._update_theaudiodb(self.recording, force=True)
             lookup.assert_called_once()
         self.recording.rating = None
-        with patch.object(
-            theaudiodb_service,
-            "fetch_theaudiodb_track_details",
-            return_value={"rating": "invalid"},
+        with (
+            patch.object(
+                catalog,
+                "get_config",
+                return_value=SonoraConfig(enable_theaudiodb=True),
+            ),
+            patch.object(
+                theaudiodb_service,
+                "fetch_theaudiodb_track_details",
+                return_value={"rating": "invalid"},
+            ),
         ):
             catalog._update_theaudiodb(self.recording)
         self.assertIsNone(self.recording.rating)

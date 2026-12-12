@@ -790,10 +790,11 @@ def _apply_mb_release_metadata(
         track_info.musicbrainz_albumid = None
         track_info.metadata_sources.pop("musicbrainz_albumid", None)
         _rollback_tentative_release()
-        track_info.metadata_conflicts["musicbrainz_albumid"] = (
-            "MusicBrainz release title describes a different edition; "
-            "release metadata withheld."
-        )
+        if not tentative_album_search:
+            track_info.metadata_conflicts["musicbrainz_albumid"] = (
+                "MusicBrainz release title describes a different edition; "
+                "release metadata withheld."
+            )
         return
 
     release_recordings = mb_rel.get("tracks_by_mbid")
@@ -803,6 +804,15 @@ def _apply_mb_release_metadata(
         and "musicbrainz_trackid" in track_info.metadata_conflicts
     ):
         return
+    matched_recording_ids: list[str] = []
+    if isinstance(release_recordings, dict):
+        matched_recording_ids = [
+            str(rec_mbid)
+            for rec_mbid, recording in release_recordings.items()
+            if isinstance(recording, dict)
+            and is_valid_uuid(str(rec_mbid))
+            and _recording_matches_track_identity(track_info, recording)
+        ]
     if (
         isinstance(release_recordings, dict)
         and not _is_generic(track_info.artist, "artist")
@@ -814,21 +824,22 @@ def _apply_mb_release_metadata(
                 in ("MusicBrainz", "AcoustID")
                 and track_info.musicbrainz_trackid not in release_recordings
             )
-            or not any(
-                _recording_matches_track_identity(track_info, recording)
-                for recording in release_recordings.values()
-                if isinstance(recording, dict)
-            )
+            or not matched_recording_ids
         )
     ):
         track_info.musicbrainz_albumid = None
         track_info.metadata_sources.pop("musicbrainz_albumid", None)
         _rollback_tentative_release()
-        track_info.metadata_conflicts["musicbrainz_albumid"] = (
-            "MusicBrainz release does not contain the verified recording; "
-            "release identifier removed and release metadata withheld."
-        )
+        if not tentative_album_search:
+            track_info.metadata_conflicts["musicbrainz_albumid"] = (
+                "MusicBrainz release does not contain the verified recording; "
+                "release identifier removed and release metadata withheld."
+            )
         return
+
+    if not track_info.musicbrainz_trackid and len(matched_recording_ids) == 1:
+        track_info.musicbrainz_trackid = matched_recording_ids[0]
+        track_info.metadata_sources["musicbrainz_trackid"] = "MusicBrainz"
 
     mb_rel_map = {
         "barcode": "barcode",

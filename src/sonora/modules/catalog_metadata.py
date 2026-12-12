@@ -334,10 +334,12 @@ def _update_itunes(
                 "notexplicit",
                 "cleaned",
             }:
-                track_info.advisory = (
-                    "Explicit" if api_payload["explicitness"] == "explicit" else None
-                )
-                track_info.metadata_sources["advisory"] = "iTunes"
+                if api_payload["explicitness"] == "explicit":
+                    track_info.advisory = "Explicit"
+                    track_info.metadata_sources["advisory"] = "iTunes"
+                else:
+                    track_info.advisory = None
+                    track_info.metadata_sources.pop("advisory", None)
             compatible_album = _compatible_release_layout(
                 track_info, album_itunes_details
             )
@@ -979,6 +981,8 @@ def _update_genius(track_info: TrackInfo, genius_api_token: str | None) -> None:
 
 
 def _update_theaudiodb(track_info: TrackInfo, force: bool = False) -> None:
+    if not get_config().enable_theaudiodb:
+        return
     if not (
         force
         or not track_info.music_video_url

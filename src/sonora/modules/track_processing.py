@@ -704,6 +704,8 @@ def _load_local_lyrics(
             "headers, timestamps, script, or recording identity conflict with local evidence; "
             "reuse withheld."
         )
+        if state.rejected_content is None:
+            state.rejected_content = cleaned_embedded
         state.embedded_quality = 0
         state.review_required = True
 
@@ -1188,7 +1190,24 @@ def process_track_lyrics(
                 details=details,
             )
 
-    # A forced lookup must not replace synchronized lyrics with a lower timing tier.
+    # A forced lookup must not replace synchronized lyrics with a lower timing tier,
+    # including rich word-synced local lyrics flagged for timestamp review whose
+    # lyric words match the fetched candidate.
+    rejected_quality = get_lyrics_quality(state.rejected_content)
+    if (
+        rejected_quality >= 3
+        and new_quality < rejected_quality
+        and state.rejected_content
+        and lyrics_word_body(state.rejected_content) == lyrics_word_body(lyrics_text)
+    ):
+        return _keep_existing_lyrics(
+            lrc_path,
+            state,
+            force=force,
+            dry_run=dry_run,
+            conflicts=conflicts,
+            details=details,
+        )
     if state.quality >= 2 and new_quality < state.quality:
         return _keep_existing_lyrics(
             lrc_path,

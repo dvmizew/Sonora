@@ -263,13 +263,20 @@ def _score_itunes_album(
     album: str,
     normalized_target: str,
     expected_track_count: int | None = None,
+    expected_advisory: str | None = None,
 ) -> float:
     collection_title = str(album_dict.get("collectionName", ""))
     candidate_artist = str(album_dict.get("artistName", ""))
     score = score_artist_title_match(artist, album, candidate_artist, collection_title)
     if normalize_str(collection_title) == normalized_target:
         score += 30.0
-    if str(album_dict.get("collectionExplicitness", "")).lower() == "explicit":
+    explicitness = str(album_dict.get("collectionExplicitness", "")).lower()
+    if expected_advisory == "Explicit":
+        if explicitness == "explicit":
+            score += 40.0
+        elif explicitness == "cleaned":
+            score -= 80.0
+    elif explicitness == "explicit":
         score += 15.0
     candidate_track_count = safe_int(album_dict.get("trackCount"))
     if expected_track_count is not None and candidate_track_count is not None:
@@ -289,6 +296,7 @@ def fetch_itunes_album_details(
     album: str,
     expected_track_count: int | None = None,
     collection_id: str | None = None,
+    expected_advisory: str | None = None,
 ) -> dict[str, object] | None:
     """
     Fetch album details and index its recordings by title and disc position.
@@ -333,6 +341,7 @@ def fetch_itunes_album_details(
                         album,
                         normalized_target,
                         expected_track_count,
+                        expected_advisory=expected_advisory,
                     ),
                     candidate,
                 )

@@ -596,9 +596,7 @@ def _resolve_album_metadata_context(
         for audio_path, track in zip(audio_files, track_metadata, strict=True)
         if track is not None
     }
-    if len(audio_files) == 1 and get_config().is_generic_container(
-        get_album_root_directory(album_dir).name
-    ):
+    if get_config().is_generic_container(get_album_root_directory(album_dir).name):
         return album_context
     try:
         sample_artist, sample_album = _resolve_album_folder_identity(
@@ -645,8 +643,7 @@ def _resolve_album_metadata_context(
                 expected_medium_count=total_discs,
                 expected_advisory=expected_advisory,
             )
-            if not (release_info and release_info.get("id")):
-                album_context.mb_album_searched = True
+            album_context.mb_album_searched = True
         if release_info and release_info.get("id"):
             album_context.musicbrainz_id = str(release_info["id"])
             album_context.mb_release_details = (
@@ -704,6 +701,7 @@ def _resolve_album_metadata_context(
                 sample_album,
                 expected_track_count=len(audio_files),
                 collection_id=collection_id,
+                expected_advisory=expected_advisory,
             )
         except _NETWORK_EXCEPTIONS as error:
             LOG.debug(f"Pre-fetching Apple album metadata failed: {error}")
@@ -1158,7 +1156,9 @@ def tag_album_folder(
         with (
             interactive_pause_listener(progress, task) as pause_stop_event,
             ThreadPoolExecutor(max_workers=max_threads) as executor,
-            ThreadPoolExecutor(max_workers=max_threads) as provider_executor,
+            ThreadPoolExecutor(
+                max_workers=min(max_threads * 4, 48)
+            ) as provider_executor,
             ThreadPoolExecutor(max_workers=folder_workers) as folder_executor,
         ):
 
@@ -1308,6 +1308,28 @@ def tag_album_folder(
                     folder_results[index] = current_album_results
 
             try:
+                if len(outdated_files) >= 4:
+
+                    def _read_prefetch_isrc(path: Path) -> str | None:
+                        try:
+                            scanned = metadata_module.read_track_metadata(path)
+                        except OSError:
+                            return None
+                        if scanned.isrc and (force or not scanned.musicbrainz_trackid):
+                            return scanned.isrc
+                        return None
+
+                    isrcs_to_prefetch = [
+                        isrc
+                        for isrc in executor.map(
+                            _read_prefetch_isrc, sorted(outdated_files)
+                        )
+                        if isrc is not None
+                    ]
+                    if len(isrcs_to_prefetch) >= 2:
+                        musicbrainz_service.prefetch_musicbrainz_isrcs(
+                            isrcs_to_prefetch
+                        )
                 folder_futures = [
                     folder_executor.submit(
                         _process_album_group, idx, album_dir, audio_files

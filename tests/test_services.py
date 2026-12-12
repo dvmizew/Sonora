@@ -726,6 +726,122 @@ class TestAcoustidService(IsolatedTestCase):
 
         mbid = lookup_acoustid(Path("/tmp/audio.flac"), api_key="test_key")
         self.assertEqual(mbid, MBID)
+        self.assertEqual(mock_lookup.call_args.kwargs["timeout"], 15.0)
+
+    def test_musicbrainz_batch_isrc_prefetch_and_retry_guard(self) -> None:
+        from musicbrainzngs import NetworkError
+
+        from sonora.services.musicbrainz import (
+            _is_retryable_mb_error,
+            prefetch_musicbrainz_isrcs,
+        )
+
+        self.assertFalse(_is_retryable_mb_error(NetworkError("retried 8 times")))
+        self.assertTrue(_is_retryable_mb_error(NetworkError("connection reset")))
+
+        with patch("sonora.services.musicbrainz.musicbrainzngs") as mock_mb:
+            mock_mb.search_recordings.return_value = {
+                "recording-list": [
+                    {
+                        "id": MBID,
+                        "title": "Track One",
+                        "isrc-list": ["USABC2500001"],
+                        "artist-credit": [{"artist": {"name": "Artist One"}}],
+                    }
+                ]
+            }
+            cached_count = prefetch_musicbrainz_isrcs(["USABC2500001", "USABC2500002"])
+            self.assertEqual(cached_count, 2)
+            mock_mb.search_recordings.assert_called_once_with(
+                query="isrc:USABC2500001 OR isrc:USABC2500002", limit=100
+            )
+            # Subsequent fetch_track_mbid hits the pre-populated ISRC cache with 0 MB calls
+            found = fetch_track_mbid("Artist One", "Track One", isrc="USABC2500001")
+            self.assertEqual(found, MBID)
+            self.assertEqual(mock_mb.search_recordings.call_count, 1)
+
+    @patch("sonora.services.genius.SESSION.get")
+    def test_genius_album_search_caps_detail_lookups_to_top_three(
+        self, mock_get: MagicMock
+    ) -> None:
+        hits = [
+            {
+                "result": {
+                    "id": idx,
+                    "api_path": f"/songs/{idx}",
+                    "title": "Song Title",
+                    "primary_artist": {"name": "Artist"},
+                }
+            }
+            for idx in range(1, 7)
+        ]
+        search_resp = MagicMock()
+        search_resp.status_code = 200
+        search_resp.json.return_value = {"response": {"hits": hits}}
+
+        def detail_resp(song_id: int, album_name: str) -> MagicMock:
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                "response": {
+                    "song": {
+                        "id": song_id,
+                        "title": "Song Title",
+                        "primary_artist": {"name": "Artist"},
+                        "album": {"name": album_name},
+                    }
+                }
+            }
+            return resp
+
+        mock_get.side_effect = [
+            search_resp,
+            detail_resp(1, "Other Album"),
+            detail_resp(2, "Target Album"),
+            detail_resp(3, "Another Album"),
+        ]
+        result = fetch_genius_song_details(
+            "Artist", "Song Title", api_token="test_token", album="Target Album"
+        )
+        assert result is not None
+        self.assertEqual(result["genius_song_id"], 2)
+        # 1 search + at most 3 song detail lookups (not all 6)
+        self.assertEqual(mock_get.call_count, 4)
+
+    def test_itunes_album_scoring_prefers_explicit_and_penalizes_cleaned(self) -> None:
+        from sonora.services.itunes import _score_itunes_album
+
+        explicit_album: dict[str, object] = {
+            "collectionId": 1001,
+            "collectionName": "OCTANE",
+            "artistName": "Don Toliver",
+            "collectionExplicitness": "explicit",
+            "trackCount": 18,
+        }
+        cleaned_album: dict[str, object] = {
+            "collectionId": 1002,
+            "collectionName": "OCTANE",
+            "artistName": "Don Toliver",
+            "collectionExplicitness": "cleaned",
+            "trackCount": 18,
+        }
+        explicit_score = _score_itunes_album(
+            explicit_album,
+            "Don Toliver",
+            "OCTANE",
+            "octane",
+            expected_track_count=18,
+            expected_advisory="Explicit",
+        )
+        cleaned_score = _score_itunes_album(
+            cleaned_album,
+            "Don Toliver",
+            "OCTANE",
+            "octane",
+            expected_track_count=18,
+            expected_advisory="Explicit",
+        )
+        self.assertGreater(explicit_score - cleaned_score, 100.0)
 
 
 class TestFanartAndTheAudioDBService(IsolatedTestCase):
