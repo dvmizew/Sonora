@@ -258,7 +258,11 @@ class TestArtistArtwork(IsolatedTestCase):
     def test_theaudiodb_fallback_when_fanart_missing(self) -> None:
         with (
             patch.object(
-                art, "get_config", return_value=SonoraConfig(fanart_api_key="fixture")
+                art,
+                "get_config",
+                return_value=SonoraConfig(
+                    fanart_api_key="fixture", enable_theaudiodb=True
+                ),
             ),
             patch.object(art, "fetch_fanart_artist", return_value=None),
             patch.object(

@@ -145,10 +145,15 @@ def lookup_acoustid(
         duration, fingerprint = fingerprint_audio_file(file_path)
         cache_key = f"acoustid:raw:v1:{duration}:{fingerprint}"
         acoustid_lookup_payload = get_cached_api(cache_key)
+        was_cached = acoustid_lookup_payload is not None
         if acoustid_lookup_payload is None:
             acoustid_lookup_payload = retry_network_call(
                 lambda: acoustid.lookup(
-                    api_key, fingerprint, duration, meta=["recordings", "isrcs"]
+                    api_key,
+                    fingerprint,
+                    duration,
+                    meta=["recordings", "isrcs"],
+                    timeout=15.0,
                 ),
                 max_retries=3,
                 initial_delay=1.0,
@@ -229,7 +234,8 @@ def lookup_acoustid(
                 )
                 best_mbid = None
 
-        set_cached_api(cache_key, payload)
+        if not was_cached:
+            set_cached_api(cache_key, payload)
         return best_mbid
     except (AcoustidError, WebServiceError, OSError) as error:
         if _dns_error(error) is not None:

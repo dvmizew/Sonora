@@ -114,11 +114,19 @@ class RetryTransport(httpx.HTTPTransport):
             raise ValueError("max_retries must be positive")
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
-        self._lrclib_lock = threading.Lock()
+        # Bound concurrent waiters per host: allows polite LRCLIB overlap while
+        # preventing slow rate-limited hosts (iTunes/TheAudioDB) from building
+        # >60s queues under high -t and hitting ProviderDeferredError.
+        self._host_semaphores: dict[str, threading.BoundedSemaphore] = {
+            "lrclib.net": threading.BoundedSemaphore(2),
+            "itunes.apple.com": threading.BoundedSemaphore(3),
+            "www.theaudiodb.com": threading.BoundedSemaphore(3),
+        }
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host == "lrclib.net":
-            with self._lrclib_lock:
+        semaphore = self._host_semaphores.get(request.url.host)
+        if semaphore is not None:
+            with semaphore:
                 return self._handle_request(request)
         return self._handle_request(request)
 

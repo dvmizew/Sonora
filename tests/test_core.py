@@ -1460,9 +1460,10 @@ class TestCoreHttpAndRetry(IsolatedTestCase):
         ):
             responses = list(pool.map(transport.handle_request, [request] * 4))
         self.assertEqual([response.status_code for response in responses], [200] * 4)
-        self.assertEqual(maximum, 1)
+        self.assertLessEqual(maximum, 2)
         self.assertEqual(pace_request.call_count, 4)
         self.assertEqual(_HOST_LIMITERS["lrclib.net"].interval, 0.3)
+        self.assertEqual(_HOST_LIMITERS["ws.audioscrobbler.com"].interval, 0.55)
 
     def test_provider_cooldown_is_shared_and_cannot_be_shortened(self) -> None:
         from sonora.core.coordination import wait_for_provider

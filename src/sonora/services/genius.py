@@ -319,7 +319,8 @@ def fetch_genius_song_details(
             return None
         accepted: list[tuple[float, dict[str, object]]] = []
         incomplete_details = False
-        for _, hit in ranked_hits if album else ranked_hits[:1]:
+        candidates = ranked_hits[:3] if album else ranked_hits[:1]
+        for _, hit in candidates:
             api_path = hit.get("api_path")
             if not isinstance(api_path, str) or not api_path.startswith("/songs/"):
                 continue

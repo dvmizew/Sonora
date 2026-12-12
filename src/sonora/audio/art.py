@@ -306,7 +306,12 @@ def process_artist_artwork(
     )
     has_logo_image = _valid_image(artist_dir / "logo.png")
 
-    if artist_mbid and get_config().fanart_api_key and not dry_run:
+    if (
+        artist_mbid
+        and get_config().fanart_api_key
+        and not dry_run
+        and not (has_artist_image and has_banner_image and has_logo_image)
+    ):
         try:
             fanart_artist = fetch_fanart_artist(artist_mbid)
             if fanart_artist:
@@ -347,6 +352,10 @@ def process_artist_artwork(
             LOG.debug(f"Fanart artist fetch failed: {error}")
 
     if has_artist_image and has_banner_image:
+        _repair_artist_image_copies(folder_path, artist_dir, dry_run=dry_run)
+        return
+
+    if dry_run or not get_config().enable_theaudiodb:
         _repair_artist_image_copies(folder_path, artist_dir, dry_run=dry_run)
         return
 

@@ -146,6 +146,7 @@ class SonoraConfig:
     fanart_api_key: str | None = None
     fanart_client_key: str | None = None
     enable_shazam: bool = True
+    enable_theaudiodb: bool = False
 
     def __post_init__(self) -> None:
         for threshold in (
@@ -497,6 +498,33 @@ def get_config() -> SonoraConfig:
         if not isinstance(raw_data["enable_shazam"], bool):
             raise TypeError("enable_shazam must be a boolean")
         kwargs["enable_shazam"] = raw_data["enable_shazam"]
+
+    theaudiodb_env = os.environ.get("ENABLE_THEAUDIODB") or os.environ.get(
+        "SONORA_ENABLE_THEAUDIODB"
+    )
+    if theaudiodb_env is not None:
+        normalized_theaudiodb = theaudiodb_env.strip().lower()
+        if normalized_theaudiodb not in (
+            "0",
+            "false",
+            "no",
+            "off",
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            raise ValueError("ENABLE_THEAUDIODB must be a boolean")
+        kwargs["enable_theaudiodb"] = normalized_theaudiodb in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    elif "enable_theaudiodb" in raw_data:
+        if not isinstance(raw_data["enable_theaudiodb"], bool):
+            raise TypeError("enable_theaudiodb must be a boolean")
+        kwargs["enable_theaudiodb"] = raw_data["enable_theaudiodb"]
 
     return SonoraConfig(**kwargs)
 

@@ -1,6 +1,6 @@
 import re
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 import httpx
@@ -42,7 +42,9 @@ _T = TypeVar("_T")
 
 def _is_retryable_mb_error(error: Exception) -> bool:
     if isinstance(error, NetworkError):
-        return True
+        # musicbrainzngs._safe_read already retried 8 times (56s backoff) when its
+        # message reports "retried N times"; do not multiply into a 24x retry storm.
+        return "retried " not in str(error)
     if isinstance(error, ResponseError):
         cause = getattr(error, "cause", None)
         if isinstance(cause, urllib.error.HTTPError):
@@ -73,7 +75,9 @@ def init_musicbrainz(
 ) -> None:
     try:
         musicbrainzngs.set_useragent(app_name, version, contact)
-        musicbrainzngs.set_rate_limit(limit_or_interval=1.0, new_requests=1)
+        # Disable musicbrainzngs' internal global I/O lock; _MB_LIMITER enforces
+        # cross-process 1.1s pacing without holding a mutex across network RTT.
+        musicbrainzngs.set_rate_limit(False)
     except ValueError as error:
         LOG.debug(f"MusicBrainz User-Agent initialization failed: {error}")
 
@@ -422,6 +426,96 @@ def _has_unrequested_recording_disambiguation(disambig: str, title: str) -> bool
     return bool((_NON_CANONICAL_RECORDING_TOKENS & disambig_tokens) - title_tokens)
 
 
+_ISRC_PATTERN = re.compile(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
+
+
+def _normalize_isrc(isrc: str | None) -> str | None:
+    if not isrc or not isrc.strip():
+        return None
+    normalized = "".join(isrc.strip().upper().removeprefix("ISRC").split()).replace(
+        "-", ""
+    )
+    return normalized if _ISRC_PATTERN.fullmatch(normalized) else None
+
+
+def prefetch_musicbrainz_isrcs(
+    isrcs: Sequence[str],
+    *,
+    batch_size: int = 20,
+) -> int:
+    """
+    Batch-query MusicBrainz recordings by ISRC using Lucene OR clauses and populate
+    the exact per-ISRC cache keys read by fetch_track_mbid.
+    Returns the number of ISRCs newly cached.
+    """
+    uncached: list[str] = []
+    seen: set[str] = set()
+    for raw_isrc in isrcs:
+        code = _normalize_isrc(raw_isrc)
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        if get_cached_api(f"mb_recording_isrc:v1:{code}") is None:
+            uncached.append(code)
+    if len(uncached) < 2:
+        return 0
+
+    cached_count = 0
+    step = max(1, min(batch_size, 40))
+    for start in range(0, len(uncached), step):
+        chunk = uncached[start : start + step]
+        chunk_set = set(chunk)
+        lucene_query = " OR ".join(f"isrc:{code}" for code in chunk)
+        try:
+            result = _call_musicbrainz(
+                musicbrainzngs.search_recordings, query=lucene_query, limit=100
+            )
+            payload = require_api_object(
+                result, "MusicBrainz batch ISRC search response"
+            )
+            records = require_api_records(
+                payload.get("recording-list", []), "MusicBrainz batch recordings"
+            )
+        except (
+            MusicBrainzError,
+            OSError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+        ) as error:
+            LOG.debug(f"MusicBrainz batch ISRC prefetch failed: {error}")
+            break
+
+        grouped: dict[str, list[dict[str, object]]] = {code: [] for code in chunk}
+        for recording in records:
+            raw_isrc_list = recording.get("isrc-list")
+            if not isinstance(raw_isrc_list, list):
+                continue
+            for rec_isrc in raw_isrc_list:
+                code = _normalize_isrc(str(rec_isrc))
+                if code and code in chunk_set:
+                    grouped[code].append(recording)
+
+        truncated = len(records) >= 100
+        for code, matched_records in grouped.items():
+            if matched_records:
+                set_cached_api(
+                    f"mb_recording_isrc:v1:{code}",
+                    {"recording-list": matched_records},
+                    expire_seconds=DEFAULT_API_TTL_SECONDS,
+                )
+                cached_count += 1
+            elif not truncated:
+                set_cached_api(
+                    f"mb_recording_isrc:v1:{code}",
+                    {"recording-list": []},
+                    expire_seconds=NEGATIVE_API_TTL_SECONDS,
+                )
+                cached_count += 1
+
+    return cached_count
+
+
 @coalesce_lookup
 def fetch_track_mbid(
     artist: str,
@@ -431,17 +525,14 @@ def fetch_track_mbid(
 ) -> str | None:
     cleaned_title = clean_title(title)
     searches = []
-    if isrc and isrc.strip():
-        normalized_isrc = "".join(
-            isrc.strip().upper().removeprefix("ISRC").split()
-        ).replace("-", "")
-        if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", normalized_isrc):
-            searches.append(
-                (
-                    f"mb_recording_isrc:v1:{normalized_isrc}",
-                    {"isrc": normalized_isrc},
-                )
+    normalized_isrc = _normalize_isrc(isrc)
+    if normalized_isrc:
+        searches.append(
+            (
+                f"mb_recording_isrc:v1:{normalized_isrc}",
+                {"isrc": normalized_isrc},
             )
+        )
     searches.append(
         (
             f"mb_recording_search:v1:{normalize_str(artist)}:{normalize_str(cleaned_title)}",
@@ -950,7 +1041,6 @@ def search_musicbrainz_artists(
     cached = get_cached_api(cache_key)
     if isinstance(cached, list):
         return require_api_records(cached, "Cached MusicBrainz artists")
-    init_musicbrainz()
     try:
         artist_search_payload: Any = _call_musicbrainz(
             musicbrainzngs.search_artists, query=query, limit=limit

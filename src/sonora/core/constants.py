@@ -69,7 +69,9 @@ RATE_LIMIT_GENIUS: float = 0.5
 RATE_LIMIT_ACOUSTID: float = (
     0.4  # AcoustID API (official policy max 3 req/s = 0.33s; 0.4s safety buffer)
 )
-RATE_LIMIT_LASTFM: float = 0.25
+RATE_LIMIT_LASTFM: float = (
+    0.55  # Last.fm API fair-use policy (<= 2 req/s rolling 5-min average)
+)
 RATE_LIMIT_DEEZER: float = (
     0.15  # Application pacing; server throttling is handled through Retry-After.
 )
