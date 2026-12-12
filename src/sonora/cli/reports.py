@@ -40,7 +40,6 @@ def _tag_coverage_counts(tagged_tracks: list[TrackInfo]) -> dict[str, int]:
         "composer": "composer",
         "producers": "producers",
         "advisory": "advisory",
-        "discogs": "discogs_release_id",
     }
     counts = {
         metric: sum(getattr(track, field) is not None for track in tagged_tracks)
@@ -50,6 +49,11 @@ def _tag_coverage_counts(tagged_tracks: list[TrackInfo]) -> dict[str, int]:
         bpm=sum((safe_float(track.bpm) or 0) > 0 for track in tagged_tracks),
         lyrics=sum(
             track.lyrics is not None or track.synced_lyrics is not None
+            for track in tagged_tracks
+        ),
+        discogs=sum(
+            bool(track.discogs_release_id or track.discogs_artist_id)
+            or "Discogs" in track.metadata_sources.values()
             for track in tagged_tracks
         ),
         genius=sum(
